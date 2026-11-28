@@ -3,6 +3,7 @@ import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:saboor_browser/main.dart';
 import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/ui/chrome/chrome_widgets.dart' show UrlBarFrame;
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 
@@ -45,6 +46,44 @@ void main() {
     expect(find.text('Top sites'), findsOneWidget);
     expect(find.byTooltip('New tab'), findsOneWidget);
     expect(find.byTooltip('Appearance settings'), findsOneWidget);
+  });
+
+  testWidgets('address bar text does not mirror into the start-page search box and the dropdown matches its width', (tester) async {
+    tester.view.physicalSize = const Size(1400, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BrowserShell(palette: palette, onPaletteSelected: _ignorePalette),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    final fields = find.byType(TextField);
+    expect(fields, findsNWidgets(2)); // address bar + start-page search box
+    final addressBar = fields.at(0);
+    final startBox = fields.at(1);
+
+    await tester.tap(addressBar);
+    await tester.pump();
+    await tester.enterText(addressBar, 'fast');
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(tester.widget<TextField>(addressBar).controller!.text, 'fast');
+    expect(tester.widget<TextField>(startBox).controller!.text, isEmpty);
+
+    // Suggestions appear (typed search first, plus the well-known site).
+    expect(find.textContaining('Search Google for'), findsOneWidget);
+    expect(find.text('Fast.com (speed test)'), findsOneWidget);
+
+    // The dropdown is exactly as wide as the address bar frame.
+    final bar = tester.getSize(find.byType(UrlBarFrame));
+    final dropdown = tester.getSize(find.ancestor(
+      of: find.textContaining('Search Google for'),
+      matching: find.byType(ListView),
+    ).first);
+    expect(dropdown.width, closeTo(bar.width, 4.0)); // minus the 1.5 px border each side
   });
 
   testWidgets('new-tab button adds an independent tab', (tester) async {

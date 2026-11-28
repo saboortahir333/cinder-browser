@@ -264,9 +264,10 @@ Future<void> showShieldsSettings(
   required bool httpsOnly,
   required bool trackers,
   required bool malware,
-  required void Function(bool httpsOnly, bool trackers, bool malware) onChanged,
+  required bool suggestions,
+  required void Function(bool httpsOnly, bool trackers, bool malware, bool suggestions) onChanged,
 }) {
-  var h = httpsOnly, t = trackers, m = malware;
+  var h = httpsOnly, t = trackers, m = malware, sg = suggestions;
   return showDialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -278,7 +279,7 @@ Future<void> showShieldsSettings(
           value: v,
           onChanged: (x) {
             setState(() => set(x));
-            onChanged(h, t, m);
+            onChanged(h, t, m, sg);
           },
         );
         return AlertDialog(
@@ -296,6 +297,7 @@ Future<void> showShieldsSettings(
                 row('HTTPS-only mode', 'Upgrade http:// pages to https://. If a site has no HTTPS you are asked before using HTTP.', h, (x) => h = x),
                 row('Block trackers and ads', 'EasyList and EasyPrivacy rules, applied to every request. Lists refresh weekly.', t, (x) => t = x),
                 row('Warn about deceptive sites', 'Blocks pages listed by abuse.ch URLhaus as distributing malware.', m, (x) => m = x),
+                row('Search suggestions', 'Sends what you type in the address bar to your search engine after a short pause. Never in private windows, never for web addresses.', sg, (x) => sg = x),
                 Align(
                   alignment: Alignment.centerLeft,
                   child: Text('Cinder sends no telemetry.', style: TextStyle(color: p.muted, fontSize: 12)),

@@ -20,6 +20,13 @@ Cinder does not include analytics, advertising or telemetry. If diagnostics are
 ever added they will be opt-in only (off by default) and never active in private
 windows.
 
+## Search suggestions
+While you type in the address bar, Cinder can ask your chosen search engine
+(Google, DuckDuckGo, Bing or Brave Search) for suggestions, like other browsers.
+This sends the text you typed to that engine after a short pause. It is never
+done in private windows, never for text that looks like a web address, and
+custom search engines never get it. Turn it off in menu > Privacy and security.
+
 ## Tracker blocking and safety lists
 Cinder downloads public filter lists (EasyList and EasyPrivacy from easylist.to,
 and the abuse.ch URLhaus host list) about once a week. The request contains no

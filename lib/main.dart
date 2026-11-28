@@ -57,6 +57,7 @@ import 'package:saboor_browser/security/filter_lists.dart';
 import 'package:saboor_browser/security/request_filter.dart';
 import 'package:saboor_browser/security/request_policy.dart';
 import 'package:saboor_browser/security/page_messages.dart';
+import 'package:saboor_browser/services/search_suggest_service.dart';
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust_adblock;
 
 Future<void> main(List<String> args) async {
@@ -480,6 +481,17 @@ class _BrowserShellState extends State<BrowserShell>
   final PrefsStore _prefs = PrefsStore.instance;
   final TextEditingController _urlController = TextEditingController();
   final FocusNode _urlFocusNode = FocusNode();
+  // The new-tab page has its own search box: it must not mirror the address bar.
+  final TextEditingController _startSearchController = TextEditingController();
+  final FocusNode _startSearchFocus = FocusNode();
+  final GlobalKey _addressBarKey = GlobalKey();
+  final SearchSuggestService _suggestService = SearchSuggestService();
+  Timer? _suggestTimer;
+  bool _suppressSuggest = false;
+  bool _searchSuggestionsOn = true;
+  String _typedQuery = '';
+  String _remoteFor = '';
+  List<String> _remoteSuggestions = const [];
   final List<_BrowserTab> _tabs = [];
 
   int _activeTabIndex = 0;
@@ -611,6 +623,7 @@ class _BrowserShellState extends State<BrowserShell>
 
   Future<void> _startShields() async {
     try {
+      _searchSuggestionsOn = await PrefsStore.instance.getBool('search_suggestions') ?? true;
       _requestPolicy.httpsOnly = await PrefsStore.instance.getBool('shield_https_only') ?? true;
       _requestPolicy.blockTrackers = await PrefsStore.instance.getBool('shield_trackers') ?? true;
       _requestPolicy.blockMalware = await PrefsStore.instance.getBool('shield_malware') ?? true;
@@ -772,7 +785,10 @@ class _BrowserShellState extends State<BrowserShell>
     httpsOnly: _requestPolicy.httpsOnly,
     trackers: _requestPolicy.blockTrackers,
     malware: _requestPolicy.blockMalware,
-    onChanged: (h, t, m) {
+    suggestions: _searchSuggestionsOn,
+    onChanged: (h, t, m, s) {
+      _searchSuggestionsOn = s;
+      unawaited(PrefsStore.instance.setBool('search_suggestions', s));
       _requestPolicy.httpsOnly = h;
       _requestPolicy.blockTrackers = t;
       _requestPolicy.blockMalware = m;
@@ -1118,9 +1134,20 @@ class _BrowserShellState extends State<BrowserShell>
     } catch (_) {}
   }
 
+  /// Sets the address bar text without re-running suggestions.
+  void _setUrlTextQuietly(String text) {
+    _suppressSuggest = true;
+    _urlController.text = text;
+    _urlController.selection = TextSelection.collapsed(offset: text.length);
+    _suppressSuggest = false;
+  }
+
   void _onUrlTextChanged() {
+    if (_suppressSuggest) return;
     final query = _urlController.text;
     if (!_urlFocusNode.hasFocus || query.trim().isEmpty) {
+      _suggestTimer?.cancel();
+      _suggestService.cancelPending();
       if (_showSuggestions) {
         setState(() {
           _showSuggestions = false;
@@ -1130,18 +1157,44 @@ class _BrowserShellState extends State<BrowserShell>
       }
       return;
     }
+    _typedQuery = query;
+    _refreshSuggestions(query);
+    _scheduleRemoteSuggestions(query);
+  }
 
+  void _refreshSuggestions(String query) {
     final suggestions = FuzzySearchEngine.getSuggestions(
       query: query,
       bookmarks: _bookmarks,
       history: _historyCache,
       searchHistory: _searchHistoryCache,
+      engine: AppServices.searchEngine,
+      remote: _remoteFor == query.trim().toLowerCase() ? _remoteSuggestions : const [],
     );
-
     setState(() {
       _fuzzySuggestions = suggestions;
       _showSuggestions = suggestions.isNotEmpty;
       _selectedSuggestionIndex = -1;
+    });
+  }
+
+  /// After a short pause in typing, asks the user's search engine for
+  /// suggestions (never in private windows, never for text that is an address).
+  void _scheduleRemoteSuggestions(String query) {
+    _suggestTimer?.cancel();
+    final q = query.trim();
+    if (!_searchSuggestionsOn || _isPrivate || q.length < 2) return;
+    if (_fuzzySuggestions.isNotEmpty && _fuzzySuggestions.first.type == FuzzySuggestionType.url &&
+        _fuzzySuggestions.first.score >= 5000) {
+      return; // looks like an address, not a search
+    }
+    _suggestTimer = Timer(const Duration(milliseconds: 150), () async {
+      final list = await _suggestService.fetch(AppServices.searchEngine, q);
+      if (!mounted || list.isEmpty) return;
+      if (_urlController.text.trim() != q || !_urlFocusNode.hasFocus) return;
+      _remoteFor = q.toLowerCase();
+      _remoteSuggestions = list;
+      _refreshSuggestions(_urlController.text);
     });
   }
 
@@ -1162,8 +1215,8 @@ class _BrowserShellState extends State<BrowserShell>
   void _selectFuzzySuggestion(FuzzySuggestion suggestion) {
     setState(() {
       _showSuggestions = false;
-      _urlController.text = suggestion.url;
     });
+    _setUrlTextQuietly(suggestion.fillText);
     unawaited(_navigate(suggestion.url));
   }
 
@@ -3146,6 +3199,9 @@ class _BrowserShellState extends State<BrowserShell>
     }
     _findController.dispose();
     _findFocusNode.dispose();
+    _suggestTimer?.cancel();
+    _startSearchController.dispose();
+    _startSearchFocus.dispose();
     _urlController.dispose();
     _urlFocusNode.dispose();
     _shellFocusNode.dispose();
@@ -4513,11 +4569,8 @@ class _BrowserShellState extends State<BrowserShell>
         setState(() {
           _selectedSuggestionIndex =
               (_selectedSuggestionIndex + 1) % _fuzzySuggestions.length;
-          _urlController.text = _fuzzySuggestions[_selectedSuggestionIndex].url;
-          _urlController.selection = TextSelection.collapsed(
-            offset: _urlController.text.length,
-          );
         });
+        _setUrlTextQuietly(_fuzzySuggestions[_selectedSuggestionIndex].fillText);
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowUp) {
@@ -4525,17 +4578,16 @@ class _BrowserShellState extends State<BrowserShell>
           _selectedSuggestionIndex =
               (_selectedSuggestionIndex - 1 + _fuzzySuggestions.length) %
               _fuzzySuggestions.length;
-          _urlController.text = _fuzzySuggestions[_selectedSuggestionIndex].url;
-          _urlController.selection = TextSelection.collapsed(
-            offset: _urlController.text.length,
-          );
         });
+        _setUrlTextQuietly(_fuzzySuggestions[_selectedSuggestionIndex].fillText);
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.escape) {
         setState(() {
           _showSuggestions = false;
         });
+        // Esc puts back what was actually typed.
+        if (_selectedSuggestionIndex >= 0) _setUrlTextQuietly(_typedQuery);
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.enter &&
@@ -4681,14 +4733,15 @@ class _BrowserShellState extends State<BrowserShell>
   }
 
   Widget _buildFuzzySuggestionsOverlay() {
+    final barWidth =
+        (_addressBarKey.currentContext?.findRenderObject() as RenderBox?)?.size.width ?? 720.0;
     return Align(
       alignment: Alignment.topLeft,
       child: Material(
         color: Colors.transparent,
-        elevation: 12,
-        shadowColor: Colors.black.withOpacity(0.3),
         child: Container(
-          constraints: const BoxConstraints(maxWidth: 720, maxHeight: 340),
+          width: barWidth,
+          constraints: const BoxConstraints(maxHeight: 380),
           decoration: BoxDecoration(
             color: _palette.raised,
             borderRadius: BorderRadius.circular(12),
@@ -4739,12 +4792,12 @@ class _BrowserShellState extends State<BrowserShell>
                   case FuzzySuggestionType.url:
                     icon = Icons.public_rounded;
                     iconColor = const Color(0xFF29B6F6);
-                    badgeText = 'Direct URL';
+                    badgeText = 'Site';
                     break;
                   case FuzzySuggestionType.webSearch:
                     icon = Icons.search_rounded;
                     iconColor = _palette.accent;
-                    badgeText = 'Google Search';
+                    badgeText = AppServices.searchEngine.name;
                     break;
                 }
 
@@ -5408,6 +5461,7 @@ class _BrowserShellState extends State<BrowserShell>
         builder: (context, _) {
           final focused = _urlFocusNode.hasFocus;
           return UrlBarFrame(
+            key: _addressBarKey,
             palette: _palette,
             focused: focused,
             child: Row(
@@ -5897,13 +5951,16 @@ class _BrowserShellState extends State<BrowserShell>
   Widget _startSearchBox() {
     return HomeSearchBar(
       palette: _palette,
-      controller: _urlController,
-      focusNode: _urlFocusNode,
+      controller: _startSearchController,
+      focusNode: _startSearchFocus,
       hint: _isPrivate
           ? 'Search privately or enter an address'
           : 'Search the web or enter an address',
       engineName: AppServices.searchEngine.name,
-      onSubmitted: (value) => unawaited(_navigate(value)),
+      onSubmitted: (value) {
+        _startSearchController.clear();
+        unawaited(_navigate(value));
+      },
     );
   }
 

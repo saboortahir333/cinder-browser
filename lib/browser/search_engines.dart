@@ -5,12 +5,26 @@ class SearchEngine {
     required this.name,
     required this.template,
     this.isCustom = false,
+    this.suggestTemplate,
   });
 
   final String id;
   final String name;
   final String template;
   final bool isCustom;
+
+  /// Optional https endpoint returning OpenSearch-style suggestions
+  /// (`["query", ["a", "b", ...]]`) with exactly one `%s`. Custom engines have none.
+  final String? suggestTemplate;
+
+  Uri? suggestUri(String query) {
+    final t = suggestTemplate;
+    if (t == null) return null;
+    final clean = SearchEngine.sanitizeQuery(query);
+    if (clean.isEmpty || clean.length > 200) return null;
+    final u = Uri.tryParse(t.replaceFirst('%s', Uri.encodeQueryComponent(clean)));
+    return (u != null && u.scheme == 'https' && u.host.isNotEmpty) ? u : null;
+  }
 
   /// Builds the results URL. The query is percent-encoded so it can never
   /// break out of the query string or inject extra parameters.
@@ -74,21 +88,25 @@ class SearchEngines {
     id: 'google',
     name: 'Google',
     template: 'https://www.google.com/search?q=%s',
+    suggestTemplate: 'https://suggestqueries.google.com/complete/search?client=firefox&q=%s',
   );
   static const SearchEngine duckDuckGo = SearchEngine(
     id: 'duckduckgo',
     name: 'DuckDuckGo',
     template: 'https://duckduckgo.com/?q=%s',
+    suggestTemplate: 'https://duckduckgo.com/ac/?type=list&q=%s',
   );
   static const SearchEngine bing = SearchEngine(
     id: 'bing',
     name: 'Bing',
     template: 'https://www.bing.com/search?q=%s',
+    suggestTemplate: 'https://api.bing.com/osjson.aspx?query=%s',
   );
   static const SearchEngine brave = SearchEngine(
     id: 'brave',
     name: 'Brave Search',
     template: 'https://search.brave.com/search?q=%s',
+    suggestTemplate: 'https://search.brave.com/api/suggest?q=%s',
   );
   static const SearchEngine startpage = SearchEngine(
     id: 'startpage',
