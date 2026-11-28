@@ -12,6 +12,7 @@ class BrowserPalette {
     required this.soft,
     required this.ink,
     required this.muted,
+    this.gradient,
   });
 
   final String id;
@@ -19,11 +20,25 @@ class BrowserPalette {
   final String subtitle;
   final String tag;
   final Color accent;
+
+  /// Solid surface for toolbars-as-dialogs, panels and the window background.
+  /// On a gradient theme it is a calm tint of the gradient.
   final Color chrome;
   final Color raised;
   final Color soft;
   final Color ink;
   final Color muted;
+
+  /// Colours the tab strip, toolbar and bookmarks bar are painted with, left to
+  /// right. Every stop is checked to keep [ink] readable (see the contrast test).
+  final List<Color>? gradient;
+
+  bool get hasGradient => gradient != null && gradient!.length >= 2;
+
+  /// The paint for the top of the window, null on a solid theme.
+  LinearGradient? get chromeGradient => hasGradient
+      ? LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: gradient!)
+      : null;
 
   /// True for dark themes (decided by the toolbar colour's luminance).
   bool get isDark => chrome.computeLuminance() < 0.35;
@@ -152,9 +167,161 @@ const List<BrowserPalette> kPalettes = <BrowserPalette>[
     ink: Color(0xFF163333),
     muted: Color(0xFF3C5E5D),
   ),
+  // Gradient themes: the tab strip, toolbar and bookmarks bar are painted with
+  // a blend, with the selected tab and address field as a soft veil on top.
+  // Light ones first, then dark. Every stop is contrast-tested.
+  BrowserPalette(
+    id: 'sunbeam',
+    name: 'Sunbeam',
+    subtitle: 'Butter yellow melting into warm amber.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFFB34700),
+    chrome: Color(0xFFFFF8E7),
+    raised: Color(0xFFFFE6A8),
+    soft: Color(0xFFEBC97A),
+    ink: Color(0xFF2B1A00),
+    muted: Color(0xFF5E4A25),
+    gradient: [Color(0xFFFFE45E), Color(0xFFFFC05A), Color(0xFFFF9F5A)],
+  ),
+  BrowserPalette(
+    id: 'rose-spark',
+    name: 'Rosé Spark',
+    subtitle: 'Blush pink drifting into soft violet.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFFB3126B),
+    chrome: Color(0xFFFFF4FA),
+    raised: Color(0xFFFFD9EA),
+    soft: Color(0xFFEDB6D2),
+    ink: Color(0xFF2E1024),
+    muted: Color(0xFF6B4659),
+    gradient: [Color(0xFFFFD3E6), Color(0xFFFFA8CE), Color(0xFFC9A4FF)],
+  ),
+  BrowserPalette(
+    id: 'coral-flare',
+    name: 'Coral Flare',
+    subtitle: 'Peach into coral, like a signal fire.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFFB1201F),
+    chrome: Color(0xFFFFF3EF),
+    raised: Color(0xFFFFD3C6),
+    soft: Color(0xFFEBA899),
+    ink: Color(0xFF33100E),
+    muted: Color(0xFF744139),
+    gradient: [Color(0xFFFFC9B3), Color(0xFFFF8E7A), Color(0xFFFF6A7A)],
+  ),
+  BrowserPalette(
+    id: 'lavender-haze',
+    name: 'Lavender Haze',
+    subtitle: 'Lilac fading into periwinkle blue.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFF5B33C7),
+    chrome: Color(0xFFF7F3FF),
+    raised: Color(0xFFE4D9FB),
+    soft: Color(0xFFC6B6EC),
+    ink: Color(0xFF201A3A),
+    muted: Color(0xFF5A5278),
+    gradient: [Color(0xFFE8DEFF), Color(0xFFC7B6FA), Color(0xFF9FB9FF)],
+  ),
+  BrowserPalette(
+    id: 'tidepool',
+    name: 'Tidepool',
+    subtitle: 'Sea-glass aqua deepening to open water.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFF0B6F86),
+    chrome: Color(0xFFF0FBFA),
+    raised: Color(0xFFCFEFF0),
+    soft: Color(0xFF9FD3D7),
+    ink: Color(0xFF0F2A33),
+    muted: Color(0xFF3D5C66),
+    gradient: [Color(0xFFCDF3EF), Color(0xFF8BDCEB), Color(0xFF78AEFF)],
+  ),
+  BrowserPalette(
+    id: 'meadow-mist',
+    name: 'Meadow Mist',
+    subtitle: 'Fresh lime greens melting into mint.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFF2E7D32),
+    chrome: Color(0xFFF4FBEA),
+    raised: Color(0xFFDCF0BE),
+    soft: Color(0xFFB4D68C),
+    ink: Color(0xFF16260F),
+    muted: Color(0xFF4A5E3B),
+    gradient: [Color(0xFFE8F7C4), Color(0xFFB3E8A4), Color(0xFF69D2A6)],
+  ),
+  BrowserPalette(
+    id: 'forge-flame',
+    name: 'Forge Flame',
+    subtitle: 'Coal black rising into a forge-orange glow.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFFFF9A5C),
+    chrome: Color(0xFF2A1612),
+    raised: Color(0xFF1D0E0B),
+    soft: Color(0xFF5A3326),
+    ink: Color(0xFFFFF3EA),
+    muted: Color(0xFFD9B8A6),
+    gradient: [Color(0xFF2A0F0A), Color(0xFF85250F), Color(0xFFB23A14)],
+  ),
+  BrowserPalette(
+    id: 'dusk-bloom',
+    name: 'Dusk Bloom',
+    subtitle: 'Indigo night blooming into magenta.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFFFF8FC0),
+    chrome: Color(0xFF221A45),
+    raised: Color(0xFF150F33),
+    soft: Color(0xFF4A3C7A),
+    ink: Color(0xFFF8F3FF),
+    muted: Color(0xFFC9BCE6),
+    gradient: [Color(0xFF1B1340), Color(0xFF4B2A7B), Color(0xFFA83C7A)],
+  ),
+  BrowserPalette(
+    id: 'deep-lagoon',
+    name: 'Deep Lagoon',
+    subtitle: 'Midnight teal opening into green-blue water.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFF5CE0D8),
+    chrome: Color(0xFF0C3340),
+    raised: Color(0xFF06222E),
+    soft: Color(0xFF215A68),
+    ink: Color(0xFFEAFBFB),
+    muted: Color(0xFFA8D2D6),
+    gradient: [Color(0xFF062E3F), Color(0xFF0A5163), Color(0xFF0D6F72)],
+  ),
+  BrowserPalette(
+    id: 'pine-hollow',
+    name: 'Pine Hollow',
+    subtitle: 'Forest shadow lit by evergreen.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFF7BE0A0),
+    chrome: Color(0xFF12301F),
+    raised: Color(0xFF0A1E15),
+    soft: Color(0xFF2C5C41),
+    ink: Color(0xFFEDFBF2),
+    muted: Color(0xFFA9CDB8),
+    gradient: [Color(0xFF0E2A1F), Color(0xFF1B5E3F), Color(0xFF2F7A4A)],
+  ),
+  BrowserPalette(
+    id: 'smoke-ash',
+    name: 'Smoke & Ash',
+    subtitle: 'Charcoal smoke, named for our salamander.',
+    tag: '🎨 Gradient',
+    accent: Color(0xFF8CB4FF),
+    chrome: Color(0xFF25272D),
+    raised: Color(0xFF131418),
+    soft: Color(0xFF454953),
+    ink: Color(0xFFF4F5F8),
+    muted: Color(0xFFB6BAC6),
+    gradient: [Color(0xFF17181C), Color(0xFF3A3D45), Color(0xFF575C68)],
+  ),
   kHighContrastDarkPalette,
   kHighContrastLightPalette,
 ];
+
+/// Soft layer used for the selected tab and the address field on a gradient
+/// theme, so the gradient shows through while text stays readable. The same
+/// value is used in the contrast test.
+Color gradientVeil(BrowserPalette p) =>
+    p.isDark ? const Color(0x57000000) : const Color(0xC7FFFFFF); // 34% black / 78% white
 
 /// Used for every private window, regardless of the saved theme (like the
 /// purple private theme in other major browsers).

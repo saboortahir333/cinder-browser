@@ -1,0 +1,826 @@
+import 'package:flutter/material.dart';
+
+import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/security/site_permissions.dart';
+import 'package:saboor_browser/ui/brand/ash_mascot.dart';
+import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
+import 'package:saboor_browser/ui/site_permissions_ui.dart' show permissionIcon, hostLabel;
+
+/// Surface colour of popover panels: one step above the toolbar.
+Color panelColor(BrowserPalette p) =>
+    p.isDark ? Color.lerp(p.chrome, Colors.white, 0.05)! : Color.lerp(p.chrome, Colors.white, 0.65)!;
+
+/// Gradient used on the "on guard" and promo cards. Always dark enough for
+/// white text (checked for every theme in the tests).
+LinearGradient guardGradient(BrowserPalette p) => LinearGradient(
+  begin: Alignment.topLeft,
+  end: Alignment.bottomRight,
+  colors: [
+    Color.lerp(p.accent, const Color(0xFF2A1250), 0.7)!,
+    Color.lerp(p.accent, Colors.black, 0.5)!,
+  ],
+);
+
+/// Opens a Firefox-style popover under [anchor] (global coordinates).
+///
+/// Closes on a click outside, on Esc, and when [builder]'s content pops the
+/// route. The panel never leaves the window: it is clamped to the screen.
+Future<T?> showAnchoredPanel<T>(
+  BuildContext context, {
+  required Rect anchor,
+  required BrowserPalette palette,
+  required WidgetBuilder builder,
+  double width = 360,
+  bool alignRight = false,
+  String label = 'Panel',
+}) {
+  final reduce = MediaQuery.of(context).disableAnimations;
+  return showGeneralDialog<T>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: 'Close $label',
+    barrierColor: Colors.transparent,
+    transitionDuration: reduce ? Duration.zero : const Duration(milliseconds: 130),
+    pageBuilder: (ctx, _, _) {
+      final size = MediaQuery.of(ctx).size;
+      // Never wider than the window, never off its edges (even a tiny one).
+      final w = width < size.width - 16 ? width : (size.width - 16).clamp(0.0, double.infinity);
+      var left = alignRight ? anchor.right - w : anchor.left;
+      left = left.clamp(8.0, (size.width - w - 8).clamp(8.0, double.infinity));
+      final top = anchor.bottom + 6;
+      return Stack(
+        children: [
+          Positioned(
+            left: left,
+            top: top,
+            width: w,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: (size.height - top - 10).clamp(120.0, 1200.0)),
+              child: Semantics(
+                scopesRoute: true,
+                explicitChildNodes: true,
+                label: label,
+                child: _PanelSurface(palette: palette, child: Builder(builder: builder)),
+              ),
+            ),
+          ),
+        ],
+      );
+    },
+    transitionBuilder: (ctx, anim, _, child) {
+      final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+      return FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(
+          alignment: alignRight ? Alignment.topRight : Alignment.topLeft,
+          scale: Tween<double>(begin: 0.97, end: 1).animate(curved),
+          child: child,
+        ),
+      );
+    },
+  );
+}
+
+class _PanelSurface extends StatelessWidget {
+  const _PanelSurface({required this.palette, required this.child});
+
+  final BrowserPalette palette;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    return Material(
+      color: panelColor(p),
+      // Rounded-rectangle shadow only (cheap); the costly case is a concave path.
+      elevation: 8,
+      shadowColor: Colors.black.withValues(alpha: p.isDark ? 0.7 : 0.35),
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: p.divider.withValues(alpha: p.isDark ? 0.7 : 0.9)),
+      ),
+      child: SingleChildScrollView(child: child),
+    );
+  }
+}
+
+/// One tappable line in a panel: icon, label, optional shortcut/value/chevron.
+class PanelRow extends StatefulWidget {
+  const PanelRow({
+    super.key,
+    required this.palette,
+    required this.label,
+    required this.onTap,
+    this.icon,
+    this.shortcut,
+    this.value,
+    this.chevron = false,
+    this.expanded,
+    this.indented = false,
+    this.autofocus = false,
+    this.semanticsLabel,
+  });
+
+  final BrowserPalette palette;
+  final String label;
+  final VoidCallback? onTap;
+  final IconData? icon;
+  final String? shortcut;
+  final String? value;
+  final bool chevron;
+
+  /// Non-null on a row that expands in place (the chevron points down when open).
+  final bool? expanded;
+  final bool indented;
+  final bool autofocus;
+  final String? semanticsLabel;
+
+  @override
+  State<PanelRow> createState() => _PanelRowState();
+}
+
+class _PanelRowState extends State<PanelRow> {
+  bool _hover = false;
+  bool _focus = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    final enabled = widget.onTap != null;
+    final highlighted = enabled && (_hover || _focus);
+    final trailing = widget.shortcut ?? widget.value;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      expanded: widget.expanded,
+      label: widget.semanticsLabel ?? (trailing == null ? widget.label : '${widget.label}, $trailing'),
+      excludeSemantics: true,
+      child: FocusableActionDetector(
+        autofocus: widget.autofocus,
+        enabled: enabled,
+        onShowHoverHighlight: (v) => setState(() => _hover = v),
+        onShowFocusHighlight: (v) => setState(() => _focus = v),
+        mouseCursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+            widget.onTap?.call();
+            return null;
+          }),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: Container(
+            height: 36,
+            margin: EdgeInsets.only(left: widget.indented ? 22 : 6, right: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            decoration: BoxDecoration(
+              color: highlighted ? p.hover : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+              // Always the same width so focusing never shifts the content.
+              border: Border.all(color: _focus ? p.accent : Colors.transparent, width: 2),
+            ),
+            child: Row(
+              children: [
+                if (widget.icon != null) ...[
+                  Icon(widget.icon, size: 18, color: enabled ? p.ink : p.muted),
+                  const SizedBox(width: 12),
+                ],
+                Expanded(
+                  child: Text(
+                    widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: enabled ? p.ink : p.muted,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                if (trailing != null)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 12),
+                    child: Text(trailing, style: TextStyle(color: p.muted, fontSize: 12)),
+                  ),
+                if (widget.chevron)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8),
+                    child: Icon(
+                      widget.expanded == true ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
+                      size: 18,
+                      color: p.muted,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class PanelDivider extends StatelessWidget {
+  const PanelDivider(this.palette, {super.key});
+
+  final BrowserPalette palette;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 12),
+    child: Divider(height: 1, thickness: 1, color: palette.divider.withValues(alpha: 0.6)),
+  );
+}
+
+/// Dark gradient card with Ash peeking in from the right, as Firefox shows its
+/// fox in the menu. [title]/[body] are real, honest status text.
+class MascotCard extends StatelessWidget {
+  const MascotCard({
+    super.key,
+    required this.palette,
+    required this.title,
+    required this.body,
+    this.action,
+    this.onAction,
+    this.onClose,
+    this.margin = const EdgeInsets.fromLTRB(10, 10, 10, 8),
+    this.mascotHeight = 96,
+  });
+
+  final BrowserPalette palette;
+  final String title;
+  final String body;
+  final String? action;
+  final VoidCallback? onAction;
+  final VoidCallback? onClose;
+  final EdgeInsets margin;
+
+  /// Height of Ash; the card is at least this tall so Ash shows in full.
+  final double mascotHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    const white = Colors.white;
+    return Container(
+      margin: margin,
+      // Tall enough for Ash to show in full, even with a short message.
+      constraints: BoxConstraints(minHeight: mascotHeight),
+      decoration: BoxDecoration(
+        gradient: guardGradient(p),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          Positioned(
+            right: -mascotHeight * 0.15,
+            bottom: -mascotHeight * 0.1,
+            child: ExcludeSemantics(child: AshMascot(height: mascotHeight)),
+          ),
+          Padding(
+            padding: EdgeInsets.fromLTRB(14, 12, onClose != null ? 34 : 14, 14),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Padding(
+                    // Leave room for Ash on the right.
+                    padding: EdgeInsets.only(right: mascotHeight * 0.72),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          style: const TextStyle(color: white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          body,
+                          style: const TextStyle(color: Color(0xE6FFFFFF), fontSize: 12, height: 1.35),
+                        ),
+                        if (action != null) ...[
+                          const SizedBox(height: 10),
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: white,
+                              foregroundColor: const Color(0xFF1B0E36),
+                              minimumSize: const Size(0, 32),
+                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                              // From the theme: a bare TextStyle would lose the app font.
+                              textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            onPressed: onAction,
+                            child: Text(action!),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (onClose != null)
+            Positioned(
+              top: 4,
+              right: 4,
+              child: IconButton(
+                tooltip: 'Dismiss',
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                color: white,
+                onPressed: onClose,
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Main menu
+// ---------------------------------------------------------------------------
+
+sealed class MenuEntry {
+  const MenuEntry();
+}
+
+class MenuAction extends MenuEntry {
+  const MenuAction(
+    this.id,
+    this.icon,
+    this.label, {
+    this.shortcut,
+    this.value,
+    this.chevron = false,
+    this.expanded,
+    this.sub = false,
+  });
+
+  final String id;
+  final IconData icon;
+  final String label;
+  final String? shortcut;
+  final String? value;
+  final bool chevron;
+
+  /// For a row that opens a section in place: whether it is open now.
+  final bool? expanded;
+
+  /// An item inside an opened section (indented).
+  final bool sub;
+}
+
+class MenuSeparator extends MenuEntry {
+  const MenuSeparator();
+}
+
+class MenuZoom extends MenuEntry {
+  const MenuZoom();
+}
+
+/// The ☰ panel: optional promo card, account row, then grouped actions.
+class MenuPanel extends StatelessWidget {
+  const MenuPanel({
+    super.key,
+    required this.palette,
+    required this.entries,
+    required this.onSelect,
+    required this.zoomLabel,
+    required this.onZoomOut,
+    required this.onZoomIn,
+    required this.onZoomReset,
+    required this.accountTitle,
+    required this.accountSubtitle,
+    required this.onAccount,
+    this.signInLabel,
+    this.promo,
+  });
+
+  final BrowserPalette palette;
+  final List<MenuEntry> entries;
+  final void Function(String id) onSelect;
+  final String zoomLabel;
+  final VoidCallback onZoomOut;
+  final VoidCallback onZoomIn;
+  final VoidCallback onZoomReset;
+  final String accountTitle;
+  final String accountSubtitle;
+  final VoidCallback? onAccount;
+  final String? signInLabel;
+  final Widget? promo;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    var first = true;
+    final rows = <Widget>[];
+    for (final e in entries) {
+      switch (e) {
+        case MenuAction():
+          rows.add(PanelRow(
+            palette: p,
+            label: e.label,
+            icon: e.icon,
+            shortcut: e.shortcut,
+            value: e.value,
+            chevron: e.chevron,
+            expanded: e.expanded,
+            indented: e.sub,
+            autofocus: first && promo == null,
+            onTap: () => onSelect(e.id),
+          ));
+          first = false;
+        case MenuSeparator():
+          rows.add(PanelDivider(p));
+        case MenuZoom():
+          rows.add(_ZoomRow(
+            palette: p,
+            label: zoomLabel,
+            onMinus: onZoomOut,
+            onPlus: onZoomIn,
+            onReset: onZoomReset,
+          ));
+      }
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ?promo,
+        if (onAccount != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 12, 6),
+            child: Row(
+              children: [
+                Icon(Icons.cloud_sync_outlined, size: 20, color: p.accent),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(accountTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: p.ink, fontSize: 13.5, fontWeight: FontWeight.w600)),
+                      if (accountSubtitle.isNotEmpty)
+                        Text(accountSubtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: p.muted, fontSize: 11.5)),
+                    ],
+                  ),
+                ),
+                if (signInLabel != null)
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: p.ink,
+                      side: BorderSide(color: p.ink.withValues(alpha: 0.7)),
+                      minimumSize: const Size(0, 32),
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                      textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onPressed: onAccount,
+                    child: Text(signInLabel!),
+                  )
+                else
+                  IconButton(
+                    tooltip: 'Account',
+                    onPressed: onAccount,
+                    icon: Icon(Icons.chevron_right_rounded, color: p.muted),
+                  ),
+              ],
+            ),
+          ),
+        if (onAccount != null) PanelDivider(p),
+        Padding(padding: const EdgeInsets.only(bottom: 6), child: Column(children: rows)),
+      ],
+    );
+  }
+}
+
+class _ZoomRow extends StatelessWidget {
+  const _ZoomRow({
+    required this.palette,
+    required this.label,
+    required this.onMinus,
+    required this.onPlus,
+    required this.onReset,
+  });
+
+  final BrowserPalette palette;
+  final String label;
+  final VoidCallback onMinus;
+  final VoidCallback onPlus;
+  final VoidCallback onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    Widget btn(IconData icon, String tip, VoidCallback f) => IconButton(
+      tooltip: tip,
+      onPressed: f,
+      visualDensity: VisualDensity.compact,
+      iconSize: 18,
+      color: p.ink,
+      icon: Icon(icon),
+    );
+    return Container(
+      height: 38,
+      margin: const EdgeInsets.symmetric(horizontal: 6),
+      padding: const EdgeInsets.only(left: 10, right: 4),
+      child: Row(
+        children: [
+          Icon(Icons.zoom_in_rounded, size: 18, color: p.ink),
+          const SizedBox(width: 12),
+          Expanded(child: Text('Zoom', style: TextStyle(color: p.ink, fontSize: 13.5, fontWeight: FontWeight.w500))),
+          btn(Icons.remove_rounded, 'Zoom out (Ctrl+-)', onMinus),
+          Tooltip(
+            message: 'Reset zoom (Ctrl+0)',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: onReset,
+              child: SizedBox(
+                width: 48,
+                height: 28,
+                child: Center(child: Text(label, style: TextStyle(color: p.ink, fontSize: 12.5))),
+              ),
+            ),
+          ),
+          btn(Icons.add_rounded, 'Zoom in (Ctrl++)', onPlus),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Site information (lock icon)
+// ---------------------------------------------------------------------------
+
+enum SiteConnection { secure, insecure, internal }
+
+class SiteInfoPanel extends StatefulWidget {
+  const SiteInfoPanel({
+    super.key,
+    required this.palette,
+    required this.origin,
+    required this.connection,
+    required this.connectionDetail,
+    required this.shieldsOn,
+    required this.onShieldsChanged,
+    required this.blockedCount,
+    required this.store,
+    required this.onClearData,
+    required this.onPrivacySettings,
+    required this.onAllPermissions,
+  });
+
+  final BrowserPalette palette;
+  final String origin;
+  final SiteConnection connection;
+  final String connectionDetail;
+  final bool shieldsOn;
+  final ValueChanged<bool> onShieldsChanged;
+  final int blockedCount;
+  final SitePermissionStore store;
+  final VoidCallback onClearData;
+  final VoidCallback onPrivacySettings;
+  final VoidCallback onAllPermissions;
+
+  @override
+  State<SiteInfoPanel> createState() => _SiteInfoPanelState();
+}
+
+class _SiteInfoPanelState extends State<SiteInfoPanel> {
+  bool _detail = false;
+  bool _perms = false;
+  late bool _shields = widget.shieldsOn;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    final host = hostLabel(widget.origin);
+    final secure = widget.connection == SiteConnection.secure;
+    final insecure = widget.connection == SiteConnection.insecure;
+    final connLabel = secure
+        ? 'Connection secure'
+        : insecure
+        ? 'Connection not secure'
+        : 'Cinder page';
+    final connColor = insecure ? const Color(0xFFE08A1E) : p.ink;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Header: favicon + site, and the connection toggle.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 8, 6),
+          child: Row(
+            children: [
+              SiteGlyph(host: Uri.tryParse(widget.origin)?.host ?? host, size: 18, radius: 5),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  host,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: p.ink, fontSize: 13.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+              Semantics(
+                button: true,
+                label: '$connLabel. ${_detail ? 'Hide' : 'Show'} details',
+                excludeSemantics: true,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => setState(() => _detail = !_detail),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          insecure ? Icons.warning_amber_rounded : Icons.lock_outline_rounded,
+                          size: 16,
+                          color: connColor,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(connLabel, style: TextStyle(color: connColor, fontSize: 12.5)),
+                        Icon(
+                          _detail ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
+                          size: 18,
+                          color: p.muted,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (_detail)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(widget.connectionDetail, style: TextStyle(color: p.muted, fontSize: 12, height: 1.4)),
+          ),
+        if (widget.connection != SiteConnection.internal) ...[
+          MascotCard(
+            palette: p,
+            margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+            title: _shields ? 'Cinder is on guard' : 'Protections are off here',
+            body: !_shields
+                ? 'Tracker blocking and the deceptive-site check are paused for this site.'
+                : widget.blockedCount > 0
+                ? 'You’re protected. ${widget.blockedCount} tracker${widget.blockedCount == 1 ? '' : 's'} blocked on this page.'
+                : 'You’re protected. If we spot something, we’ll let you know.',
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 12, 6),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _shields ? 'Tracker and ad blocking is on' : 'Tracker and ad blocking is off',
+                        style: TextStyle(color: p.ink, fontSize: 13, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'If something looks broken on this site, try turning off protections.',
+                        style: TextStyle(color: p.muted, fontSize: 12, height: 1.35),
+                      ),
+                    ],
+                  ),
+                ),
+                Semantics(
+                  label: 'Tracker and ad blocking for this site',
+                  child: Switch(
+                    value: _shields,
+                    onChanged: (v) {
+                      setState(() => _shields = v);
+                      widget.onShieldsChanged(v);
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          PanelDivider(p),
+          ListenableBuilder(
+            listenable: widget.store,
+            builder: (context, _) {
+              final custom = SitePermission.values
+                  .where((x) => x != SitePermission.sensors && widget.store.decisionFor(widget.origin, x) != null)
+                  .length;
+              return Column(
+                children: [
+                  PanelRow(
+                    palette: p,
+                    label: 'Permissions',
+                    value: custom == 0 ? 'Ask first' : '$custom changed',
+                    chevron: true,
+                    onTap: () => setState(() => _perms = !_perms),
+                  ),
+                  if (_perms)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 2, 12, 6),
+                      child: Column(
+                        children: [
+                          for (final perm in SitePermission.values.where((x) => x != SitePermission.sensors))
+                            _PermissionLine(palette: p, store: widget.store, origin: widget.origin, permission: perm),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: widget.onAllPermissions,
+                              child: const Text('All sites…'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+          PanelDivider(p),
+          PanelRow(
+            palette: p,
+            label: 'Clear cookies and site data',
+            chevron: true,
+            onTap: widget.onClearData,
+          ),
+          PanelDivider(p),
+          PanelRow(
+            palette: p,
+            label: 'Privacy settings',
+            onTap: widget.onPrivacySettings,
+          ),
+          const SizedBox(height: 6),
+        ] else
+          const SizedBox(height: 8),
+      ],
+    );
+  }
+}
+
+class _PermissionLine extends StatelessWidget {
+  const _PermissionLine({
+    required this.palette,
+    required this.store,
+    required this.origin,
+    required this.permission,
+  });
+
+  final BrowserPalette palette;
+  final SitePermissionStore store;
+  final String origin;
+  final SitePermission permission;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    final d = store.decisionFor(origin, permission);
+    return Row(
+      children: [
+        Icon(permissionIcon(permission), size: 17, color: p.muted),
+        const SizedBox(width: 10),
+        Expanded(child: Text(permission.label, style: TextStyle(color: p.ink, fontSize: 12.5))),
+        Semantics(
+          label: '${permission.label} permission',
+          child: DropdownButton<SiteDecision?>(
+            value: d,
+            isDense: true,
+            underline: const SizedBox.shrink(),
+            dropdownColor: panelColor(p),
+            style: TextStyle(color: p.ink, fontSize: 12.5),
+            items: const [
+              DropdownMenuItem(value: null, child: Text('Ask')),
+              DropdownMenuItem(value: SiteDecision.allow, child: Text('Allow')),
+              DropdownMenuItem(value: SiteDecision.block, child: Text('Block')),
+            ],
+            onChanged: (v) => v == null ? store.reset(origin, permission) : store.set(origin, permission, v),
+          ),
+        ),
+      ],
+    );
+  }
+}
+

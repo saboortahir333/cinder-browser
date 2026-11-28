@@ -94,6 +94,24 @@ void main() {
           await tester.pump(const Duration(milliseconds: 100));
         }
       }
+      // The menu panel (Ash banner, shadow, scale-in), opened and dismissed.
+      for (var i = 0; i < 3; i++) {
+        await timed('open-menu', () async {
+          await tester.tap(find.byTooltip('Open menu'));
+          await tester.pump(const Duration(milliseconds: 16));
+        });
+        for (var j = 0; j < 10; j++) {
+          if (j == 0) mark('menu-open');
+          phase = 'menu-open';
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.tapAt(const Offset(40, 500));
+        for (var j = 0; j < 5; j++) {
+          if (j == 0) mark('menu-close');
+          phase = 'menu-close';
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
     }, reportKey: 'timeline');
     SchedulerBinding.instance.removeTimingsCallback(onTimings);
     for (final f in longFrames) {

@@ -11,6 +11,8 @@ import 'package:flutter/semantics.dart' show SemanticsService;
 import 'package:flutter/services.dart';
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
 import 'package:saboor_browser/ui/chrome/tab_chip.dart';
+import 'package:saboor_browser/ui/chrome/panels.dart';
+import 'package:saboor_browser/security/site_data.dart';
 import 'package:saboor_browser/diagnostics/perf_benchmark.dart';
 import 'package:saboor_browser/diagnostics/perf_hud.dart';
 import 'package:saboor_browser/diagnostics/perf_probe.dart';
@@ -58,6 +60,7 @@ import 'package:saboor_browser/security/request_filter.dart';
 import 'package:saboor_browser/security/request_policy.dart';
 import 'package:saboor_browser/security/page_messages.dart';
 import 'package:saboor_browser/services/search_suggest_service.dart';
+import 'package:saboor_browser/services/favicon_service.dart';
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust_adblock;
 
 Future<void> main(List<String> args) async {
@@ -485,6 +488,9 @@ class _BrowserShellState extends State<BrowserShell>
   final TextEditingController _startSearchController = TextEditingController();
   final FocusNode _startSearchFocus = FocusNode();
   final GlobalKey _addressBarKey = GlobalKey();
+  final GlobalKey _identityKey = GlobalKey();
+  final GlobalKey _menuButtonKey = GlobalKey();
+  bool _menuPromoDismissed = false;
   final SearchSuggestService _suggestService = SearchSuggestService();
   Timer? _suggestTimer;
   bool _suppressSuggest = false;
@@ -829,18 +835,93 @@ class _BrowserShellState extends State<BrowserShell>
     }
   }
 
-  void _showSiteInfo(_BrowserTab tab) {
+  /// Screen rectangle of a widget, for anchoring popover panels under it.
+  Rect? _anchorRect(GlobalKey key) {
+    final box = key.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize || !box.attached) return null;
+    return box.localToGlobal(Offset.zero) & box.size;
+  }
+
+  /// The Firefox-style panel under the lock icon: connection, protections for
+  /// this site, permissions, and clearing the site's data.
+  Future<void> _showSiteInfo(_BrowserTab tab) async {
     final origin = SitePermissionStore.originOf(tab.url);
-    if (origin == null) return;
-    unawaited(showSiteInfoDialog(
+    final anchor = _anchorRect(_identityKey);
+    if (origin == null || anchor == null) return;
+    final url = tab.url;
+    final scheme = Uri.tryParse(url)?.scheme.toLowerCase();
+    final connection = scheme == 'https'
+        ? SiteConnection.secure
+        : (scheme == 'http' ? SiteConnection.insecure : SiteConnection.internal);
+    final next = await showAnchoredPanel<String>(
       context,
-      _palette,
-      _sitePerms,
-      origin,
-      _connectionSecurityMessage(tab),
-      shieldsOn: _shieldsOnFor(tab.url),
-      onShieldsChanged: (on) => _setShieldsFor(tab.url, on),
-      blockedCount: _requestFilter?.blockedByHost[Uri.tryParse(tab.url)?.host ?? ''] ?? 0,
+      anchor: anchor,
+      palette: _palette,
+      width: 380,
+      label: 'Site information',
+      builder: (ctx) => SiteInfoPanel(
+        palette: _palette,
+        origin: origin,
+        connection: connection,
+        connectionDetail: _connectionSecurityMessage(tab),
+        shieldsOn: _shieldsOnFor(url),
+        onShieldsChanged: (on) => _setShieldsFor(url, on),
+        blockedCount: _requestFilter?.blockedByHost[Uri.tryParse(url)?.host ?? ''] ?? 0,
+        store: _sitePerms,
+        onClearData: () => Navigator.pop(ctx, 'clear'),
+        onPrivacySettings: () => Navigator.pop(ctx, 'privacy'),
+        onAllPermissions: () => Navigator.pop(ctx, 'permissions'),
+      ),
+    );
+    if (!mounted) return;
+    switch (next) {
+      case 'clear':
+        await _confirmClearSiteData(tab);
+      case 'privacy':
+        await _showShieldsSettingsDialog();
+      case 'permissions':
+        await showSitePermissionsManager(context, _palette, _sitePerms);
+    }
+  }
+
+  /// "Clear cookies and site data": asks first, then clears this site only.
+  Future<void> _confirmClearSiteData(_BrowserTab tab) async {
+    final origin = SiteData.normalizeOrigin(tab.url);
+    if (origin == null) return;
+    final host = Uri.parse(origin).host;
+    final p = _palette;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: p.chrome,
+        surfaceTintColor: Colors.transparent,
+        title: Text('Clear cookies and site data for $host?',
+            style: TextStyle(color: p.ink, fontWeight: FontWeight.w700, fontSize: 17)),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Text(
+            'You will be signed out of this site, and what it saved on this device '
+            '(cookies, local storage, caches and offline data) is deleted. '
+            'Your history, bookmarks and other sites are not affected.',
+            style: TextStyle(color: p.muted, height: 1.4),
+          ),
+        ),
+        actions: [
+          TextButton(autofocus: true, onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Clear data')),
+        ],
+      ),
+    );
+    if (go != true || !mounted) return;
+    final done = await SiteData.clearForOrigin(port: AppServices.launch.devToolsPort, origin: origin);
+    if (!mounted) return;
+    if (done) {
+      if (identical(_activeTab, tab) && tab.url.isNotEmpty) unawaited(tab.controller.reload());
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(done
+          ? 'Cleared cookies and site data for $host.'
+          : 'Could not clear data for $host. The browser engine did not accept the request.'),
     ));
   }
 
@@ -1242,6 +1323,8 @@ class _BrowserShellState extends State<BrowserShell>
 
   Future<void> _loadBookmarksBarPref() async {
     try {
+      final promo = await _prefs.getBool('menu.promoDismissed');
+      if (mounted && promo != null) setState(() => _menuPromoDismissed = promo);
       final val = await _prefs.getBool('appearance.showBookmarksBar');
       if (mounted && val != null) setState(() => _showBookmarksBar = val);
 
@@ -2690,7 +2773,7 @@ class _BrowserShellState extends State<BrowserShell>
               gradient: LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
-                colors: [palette.raised, palette.chrome, palette.soft],
+                colors: palette.gradient ?? [palette.raised, palette.chrome, palette.soft],
               ),
             ),
             padding: const EdgeInsets.all(8),
@@ -2699,7 +2782,7 @@ class _BrowserShellState extends State<BrowserShell>
                 Container(
                   height: 16,
                   decoration: BoxDecoration(
-                    color: palette.raised,
+                    color: palette.hasGradient ? gradientVeil(palette) : palette.raised,
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: Row(
@@ -3294,6 +3377,14 @@ class _BrowserShellState extends State<BrowserShell>
       tab.loadingSubscription = tab.controller.loadingState.listen((state) {
         if (!mounted) return;
         tab.isLoading = state == LoadingState.loading;
+        if (!tab.isLoading && tab.url.isNotEmpty) {
+          unawaited(
+            FaviconService.instance.refresh(
+              pageUrl: tab.url,
+              runScript: (js) => tab.controller.executeScript(js),
+            ),
+          );
+        }
         if (tab.isLoading) {
           PerfProbe.instance.loadStarted(tab.id, shieldsOn: _shieldsOnFor(tab.url));
         } else {
@@ -4306,17 +4397,7 @@ class _BrowserShellState extends State<BrowserShell>
             children: [
               Column(
                 children: [
-                  FocusScope(node: _stripScope, child: _buildTabStrip()),
-                  if (tab != null)
-                    FocusScope(node: _toolbarScope, child: _buildToolbar(tab)),
-                  if (tab?.isLoading == true)
-                    LinearProgressIndicator(
-                      minHeight: 2,
-                      color: _palette.accent,
-                      backgroundColor: _palette.soft,
-                    ),
-                  if (_showBookmarksBar)
-                    FocusScope(node: _bookmarksScope, child: _buildBookmarksBar()),
+                  _buildChromeHeader(tab),
                   if (_findOpen) _buildFindBar(),
                   Expanded(
                     child: Row(
@@ -4889,10 +4970,32 @@ class _BrowserShellState extends State<BrowserShell>
     );
   }
 
+  /// Tab strip, toolbar, progress line and bookmarks bar. On a gradient theme
+  /// one gradient is painted behind all of them (they are transparent then).
+  Widget _buildChromeHeader(_BrowserTab? tab) {
+    final header = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FocusScope(node: _stripScope, child: _buildTabStrip()),
+        if (tab != null) FocusScope(node: _toolbarScope, child: _buildToolbar(tab)),
+        if (tab?.isLoading == true)
+          LinearProgressIndicator(
+            minHeight: 2,
+            color: _palette.accent,
+            backgroundColor: _palette.soft,
+          ),
+        if (_showBookmarksBar) FocusScope(node: _bookmarksScope, child: _buildBookmarksBar()),
+      ],
+    );
+    final gradient = _palette.chromeGradient;
+    if (gradient == null) return header;
+    return DecoratedBox(decoration: BoxDecoration(gradient: gradient), child: header);
+  }
+
   Widget _buildTabStrip() {
     return Container(
       height: 48,
-      padding: const EdgeInsets.fromLTRB(8, 2, 8, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 8),
       color: _palette.frame,
       child: Row(
         children: [
@@ -4920,7 +5023,7 @@ class _BrowserShellState extends State<BrowserShell>
 
   Widget _buildPrivateBadge() {
     return Container(
-      margin: const EdgeInsets.only(left: 8, bottom: 2),
+      margin: const EdgeInsets.only(left: 8),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: _palette.accent.withValues(alpha: 0.18),
@@ -5207,10 +5310,6 @@ class _BrowserShellState extends State<BrowserShell>
           onMiddleTap: () => unawaited(_closeTab(index)),
           onSecondaryTapDown: (details) =>
               unawaited(_showTabContextMenu(details.globalPosition, tab)),
-          separator:
-              index < _tabs.length - 1 &&
-              index != _activeTabIndex &&
-              index + 1 != _activeTabIndex,
         ),
       ),
       ),
@@ -5283,166 +5382,207 @@ class _BrowserShellState extends State<BrowserShell>
     );
   }
 
-  /// The ☰ application menu (Firefox-style): everything not on the toolbar.
+  /// The ☰ application menu: a Firefox-style panel with Ash, an account row and
+  /// grouped actions. Opens under the button; everything not on the toolbar.
   Widget _buildMenuButton() {
-    return PopupMenuButton<String>(
+    return ToolbarButton(
+      key: _menuButtonKey,
+      palette: _palette,
       tooltip: 'Open menu',
-      color: _palette.toolbar,
-      position: PopupMenuPosition.under,
-      offset: const Offset(0, 4),
-      icon: Icon(Icons.menu_rounded, size: 20, color: _palette.ink),
-      onSelected: (value) {
-        switch (value) {
-          case 'new-tab':
-            unawaited(_createTab());
-          case 'private':
-            unawaited(_openPrivateWindow());
-          case 'bookmarks':
-            unawaited(_showBookmarksDialog());
-          case 'history':
-            unawaited(_showHistoryDialog());
-          case 'downloads':
-            unawaited(_showDownloadsDialog());
-          case 'find':
-            _openFind();
-          case 'print':
-            unawaited(_printPage());
-          case 'zoom-in':
-            _zoomIn();
-          case 'zoom-out':
-            _zoomOut();
-          case 'zoom-reset':
-            _zoomReset();
-          case 'bookmarks-bar':
-            unawaited(_toggleBookmarksBar());
-          case 'extensions':
-            unawaited(_showExtensionsDialog());
-          case 'site-permissions':
-            unawaited(showSitePermissionsManager(context, _palette, _sitePerms));
-          case 'shields':
-            unawaited(_showShieldsSettingsDialog());
-          case 'appearance':
-            unawaited(_showAppearanceSettings());
-          case 'search-engine':
-            unawaited(showSearchEngineDialog(context, _palette));
-          case 'devtools':
-            unawaited(_openDevTools());
-          case 'perf':
-            _togglePerfHud();
-          case 'compat':
-            unawaited(_cycleCompatRendering());
-          case 'import-bookmarks':
-            unawaited(_importBookmarks());
-          case 'default-browser':
-            unawaited(_openDefaultAppsSettings());
-          case 'check-updates':
-            unawaited(_checkForUpdates(manual: true));
-          case 'about':
-            _showAbout();
-        }
-      },
-      itemBuilder: (context) {
-        PopupMenuItem<String> item(String value, IconData icon, String label, [String? hint]) {
-          return PopupMenuItem<String>(
-            value: value,
-            height: 38,
-            child: Row(
-              children: [
-                Icon(icon, size: 18, color: _palette.muted),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(label, style: TextStyle(color: _palette.ink, fontSize: 13)),
-                ),
-                if (hint != null)
-                  Text(hint, style: TextStyle(color: _palette.muted, fontSize: 11.5)),
-              ],
-            ),
-          );
-        }
-
-        final zoom = _activeTab?.zoom ?? 1.0;
-        return [
-          item('new-tab', Icons.add_box_outlined, 'New tab', 'Ctrl+T'),
-          item('private', Icons.visibility_off_outlined, 'New private window', 'Ctrl+Shift+N'),
-          const PopupMenuDivider(),
-          item('bookmarks', Icons.bookmarks_outlined, 'Bookmarks', 'Ctrl+M'),
-          item('history', Icons.history_rounded, 'History', 'Ctrl+H'),
-          item('downloads', Icons.download_rounded, 'Downloads', 'Ctrl+J'),
-          item('extensions', Icons.extension_outlined, 'Extensions'),
-          item('site-permissions', Icons.shield_outlined, 'Site permissions'),
-          item('shields', Icons.security_rounded, 'Privacy and security'),
-          const PopupMenuDivider(),
-          item('find', Icons.search_rounded, 'Find in page…', 'Ctrl+F'),
-          item('print', Icons.print_outlined, 'Print…', 'Ctrl+P'),
-          PopupMenuItem<String>(
-            // Not disabled: a disabled item dims its icons. Taps on the +/-
-            // buttons are handled by the buttons themselves.
-            height: 40,
-            child: Row(
-              children: [
-                Icon(Icons.zoom_in_rounded, size: 18, color: _palette.muted),
-                const SizedBox(width: 12),
-                Text('Zoom', style: TextStyle(color: _palette.ink, fontSize: 13)),
-                const Spacer(),
-                _menuZoomButton(Icons.remove_rounded, 'zoom-out'),
-                SizedBox(
-                  width: 48,
-                  child: Text(
-                    PageZoom.label(zoom),
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: _palette.ink, fontSize: 12.5),
-                  ),
-                ),
-                _menuZoomButton(Icons.add_rounded, 'zoom-in'),
-              ],
-            ),
-          ),
-          const PopupMenuDivider(),
-          item(
-            'bookmarks-bar',
-            Icons.bookmark_border_rounded,
-            _showBookmarksBar ? 'Hide bookmarks bar' : 'Show bookmarks bar',
-            'Ctrl+Shift+B',
-          ),
-          item('appearance', Icons.palette_outlined, 'Themes & wallpapers'),
-          item('search-engine', Icons.manage_search_rounded, 'Search engine…'),
-          item('devtools', Icons.code_rounded, 'Developer tools', 'F12'),
-          item('perf', Icons.speed_rounded, 'Performance monitor'),
-          item(
-            'compat',
-            Icons.layers_outlined,
-            'Compatibility rendering',
-            switch (_compatPreference) {
-              CompatPreference.auto => _compatActive ? 'Auto · on' : 'Auto',
-              CompatPreference.on => 'On',
-              CompatPreference.off => 'Off',
-            },
-          ),
-          const PopupMenuDivider(),
-          item('import-bookmarks', Icons.file_upload_outlined, 'Import bookmarks…'),
-          item('default-browser', Icons.open_in_browser_rounded, 'Make Cinder your default browser'),
-          item('check-updates', Icons.system_update_alt_rounded, 'Check for updates'),
-          item('about', Icons.info_outline_rounded, 'About Cinder $kAppVersion'),
-        ];
-      },
+      icon: Icons.menu_rounded,
+      onPressed: () => unawaited(_openMenuPanel()),
     );
   }
 
-  Widget _menuZoomButton(IconData icon, String action) {
-    return Builder(
-      builder: (context) => InkWell(
-        borderRadius: BorderRadius.circular(6),
-        onTap: () {
-          if (action == 'zoom-in') _zoomIn();
-          if (action == 'zoom-out') _zoomOut();
-          Navigator.of(context).pop();
-        },
-        child: Padding(
-          padding: const EdgeInsets.all(4),
-          child: Icon(icon, size: 18, color: _palette.ink),
+  Future<void> _openMenuPanel() async {
+    final anchor = _anchorRect(_menuButtonKey);
+    if (anchor == null) return;
+    var moreOpen = false;
+    final id = await showAnchoredPanel<String>(
+      context,
+      anchor: anchor,
+      alignRight: true,
+      width: 348,
+      palette: _palette,
+      label: 'Cinder menu',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setPanel) => ListenableBuilder(
+          listenable: AppServices.account,
+          builder: (ctx, _) => _menuPanelContent(
+            ctx,
+            moreOpen: moreOpen,
+            toggleMore: () => setPanel(() => moreOpen = !moreOpen),
+            refresh: () => setPanel(() {}),
+          ),
         ),
       ),
     );
+    if (id != null && mounted) await _runMenuAction(id);
+  }
+
+  Widget _menuPanelContent(
+    BuildContext ctx, {
+    required bool moreOpen,
+    required VoidCallback toggleMore,
+    required VoidCallback refresh,
+  }) {
+    final p = _palette;
+    final state = AppServices.account.state;
+    final email = AppServices.account.email;
+    final String accountTitle;
+    final String accountSubtitle;
+    String? signIn;
+    switch (state) {
+      case AccountState.guest:
+        accountTitle = 'Cinder account';
+        accountSubtitle = 'Sync bookmarks and history, end-to-end encrypted';
+        signIn = 'Sign in';
+      case AccountState.needsVaultSetup:
+        accountTitle = email ?? 'Cinder account';
+        accountSubtitle = 'Finish setting up sync';
+        signIn = 'Set up';
+      case AccountState.locked:
+        accountTitle = email ?? 'Cinder account';
+        accountSubtitle = 'Sync is locked on this device';
+        signIn = 'Unlock';
+      case AccountState.unlocked:
+        accountTitle = email ?? 'Signed in';
+        accountSubtitle = 'Sync is on';
+    }
+    final compat = switch (_compatPreference) {
+      CompatPreference.auto => _compatActive ? 'Auto · on' : 'Auto',
+      CompatPreference.on => 'On',
+      CompatPreference.off => 'Off',
+    };
+    final entries = <MenuEntry>[
+      const MenuAction('new-tab', Icons.add_box_outlined, 'New tab', shortcut: 'Ctrl+T'),
+      const MenuAction('private', Icons.visibility_off_outlined, 'New private window', shortcut: 'Ctrl+Shift+N'),
+      const MenuSeparator(),
+      const MenuAction('bookmarks', Icons.bookmarks_outlined, 'Bookmarks', shortcut: 'Ctrl+M'),
+      const MenuAction('history', Icons.history_rounded, 'History', shortcut: 'Ctrl+H'),
+      const MenuAction('downloads', Icons.download_rounded, 'Downloads', shortcut: 'Ctrl+J'),
+      const MenuSeparator(),
+      const MenuAction('find', Icons.search_rounded, 'Find in page…', shortcut: 'Ctrl+F'),
+      const MenuAction('print', Icons.print_outlined, 'Print…', shortcut: 'Ctrl+P'),
+      const MenuZoom(),
+      const MenuSeparator(),
+      const MenuAction('appearance', Icons.palette_outlined, 'Themes & wallpapers'),
+      MenuAction(
+        'bookmarks-bar',
+        Icons.bookmark_border_rounded,
+        _showBookmarksBar ? 'Hide bookmarks bar' : 'Show bookmarks bar',
+        shortcut: 'Ctrl+Shift+B',
+      ),
+      const MenuAction('shields', Icons.security_rounded, 'Privacy and security'),
+      const MenuSeparator(),
+      MenuAction('more', Icons.build_outlined, 'More tools', chevron: true, expanded: moreOpen),
+      if (moreOpen) ...[
+        const MenuAction('extensions', Icons.extension_outlined, 'Extensions', sub: true),
+        const MenuAction('site-permissions', Icons.shield_outlined, 'Site permissions', sub: true),
+        const MenuAction('search-engine', Icons.manage_search_rounded, 'Search engine…', sub: true),
+        const MenuAction('import-bookmarks', Icons.file_upload_outlined, 'Import bookmarks…', sub: true),
+        const MenuAction('devtools', Icons.code_rounded, 'Developer tools', shortcut: 'F12', sub: true),
+        const MenuAction('perf', Icons.speed_rounded, 'Performance monitor', sub: true),
+        MenuAction('compat', Icons.layers_outlined, 'Compatibility rendering', value: compat, sub: true),
+      ],
+      const MenuSeparator(),
+      // While the promo card is up it carries this action.
+      if (_menuPromoDismissed)
+        const MenuAction('default-browser', Icons.open_in_browser_rounded, 'Make Cinder your default browser'),
+      const MenuAction('check-updates', Icons.system_update_alt_rounded, 'Check for updates'),
+      MenuAction('about', Icons.info_outline_rounded, 'About Cinder $kAppVersion'),
+    ];
+    return MenuPanel(
+      palette: p,
+      entries: entries,
+      onSelect: (id) {
+        if (id == 'more') {
+          toggleMore();
+        } else {
+          Navigator.pop(ctx, id);
+        }
+      },
+      zoomLabel: PageZoom.label(_activeTab?.zoom ?? 1.0),
+      onZoomOut: () {
+        _zoomOut();
+        refresh();
+      },
+      onZoomIn: () {
+        _zoomIn();
+        refresh();
+      },
+      onZoomReset: () {
+        _zoomReset();
+        refresh();
+      },
+      accountTitle: accountTitle,
+      accountSubtitle: accountSubtitle,
+      signInLabel: signIn,
+      // A private window never signs in (matches the account button).
+      onAccount: _isPrivate ? null : () => Navigator.pop(ctx, 'account'),
+      promo: _menuPromoDismissed
+          ? null
+          : MascotCard(
+              palette: p,
+              mascotHeight: 116,
+              title: 'Ash has your back',
+              body: 'Trackers, ads and known scam sites are blocked by default, and Cinder sends no telemetry.',
+              action: 'Set as default browser',
+              onAction: () => Navigator.pop(ctx, 'default-browser'),
+              onClose: () {
+                setState(() => _menuPromoDismissed = true);
+                unawaited(_prefs.setBool('menu.promoDismissed', true));
+                refresh();
+              },
+            ),
+    );
+  }
+
+  Future<void> _runMenuAction(String id) async {
+    switch (id) {
+      case 'account':
+        await showAccountDialog(context, _palette);
+      case 'new-tab':
+        await _createTab();
+      case 'private':
+        await _openPrivateWindow();
+      case 'bookmarks':
+        await _showBookmarksDialog();
+      case 'history':
+        await _showHistoryDialog();
+      case 'downloads':
+        await _showDownloadsDialog();
+      case 'find':
+        _openFind();
+      case 'print':
+        await _printPage();
+      case 'bookmarks-bar':
+        await _toggleBookmarksBar();
+      case 'extensions':
+        await _showExtensionsDialog();
+      case 'site-permissions':
+        await showSitePermissionsManager(context, _palette, _sitePerms);
+      case 'shields':
+        await _showShieldsSettingsDialog();
+      case 'appearance':
+        await _showAppearanceSettings();
+      case 'search-engine':
+        await showSearchEngineDialog(context, _palette);
+      case 'devtools':
+        await _openDevTools();
+      case 'perf':
+        _togglePerfHud();
+      case 'compat':
+        await _cycleCompatRendering();
+      case 'import-bookmarks':
+        await _importBookmarks();
+      case 'default-browser':
+        await _openDefaultAppsSettings();
+      case 'check-updates':
+        await _checkForUpdates(manual: true);
+      case 'about':
+        _showAbout();
+    }
   }
 
   Widget _addressBar(_BrowserTab tab) {
@@ -5467,14 +5607,17 @@ class _BrowserShellState extends State<BrowserShell>
             child: Row(
               children: [
                 Tooltip(
-                  message: _connectionSecurityMessage(tab),
+                  message: isHttp
+                      ? 'Connection not secure · site information'
+                      : (scheme == 'https' ? 'Connection secure · site information' : 'Site information'),
                   child: Semantics(
                     button: true,
                     label: 'Site information and permissions',
                     child: InkWell(
                       borderRadius: BorderRadius.circular(6),
-                      onTap: tab.url.isEmpty ? null : () => _showSiteInfo(tab),
+                      onTap: tab.url.isEmpty ? null : () => unawaited(_showSiteInfo(tab)),
                   child: Container(
+                    key: _identityKey,
                     margin: const EdgeInsets.only(left: 6),
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                     decoration: BoxDecoration(
@@ -5577,10 +5720,13 @@ class _BrowserShellState extends State<BrowserShell>
   String _connectionSecurityMessage(_BrowserTab tab) {
     final scheme = Uri.tryParse(tab.url)?.scheme.toLowerCase();
     if (scheme == 'https') {
-      return 'Secure connection (HTTPS). WebView2 manages TLS; negotiated TLS and post-quantum details are not exposed to Cinder.';
+      return 'This page was loaded over HTTPS, so what you send and receive is encrypted '
+          'on its way. The browser engine checks the site’s certificate; Cinder cannot show '
+          'certificate details yet.';
     }
     if (scheme == 'http') {
-      return 'Not secure: HTTP traffic is unencrypted.';
+      return 'Not secure: this page was loaded over HTTP, so others on your network could '
+          'read or change it. Don’t enter passwords or payment details here.';
     }
     return 'Connection security details are unavailable for this address.';
   }
@@ -5988,7 +6134,7 @@ class _BrowserShellState extends State<BrowserShell>
                 alignment: Alignment.centerLeft,
                 child: Text(
                   'Bookmarks you add show up here. Press Ctrl+D to bookmark a page.',
-                  style: TextStyle(color: _palette.muted, fontSize: 11.5),
+                  style: TextStyle(color: _palette.onChromeMuted, fontSize: 11.5),
                 ),
               ),
             )

@@ -3,26 +3,39 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/services/favicon_service.dart';
 
 /// Colour roles for the browser chrome, derived from a [BrowserPalette] so
 /// every theme (light, dark, private) gets a coherent Firefox-style layering:
 ///
 ///   frame (tab strip)  <  toolbar  <  selected tab  /  address field
 extension ChromeColors on BrowserPalette {
-  /// Tab strip background (the darkest layer).
-  Color get frame => raised;
+  /// Tab strip background (the darkest layer). Transparent on a gradient theme:
+  /// the gradient is painted once behind the whole top of the window.
+  Color get frame => hasGradient ? Colors.transparent : raised;
 
-  /// Toolbar background.
-  Color get toolbar => chrome;
+  /// Toolbar background (transparent on a gradient theme, like [frame]).
+  Color get toolbar => hasGradient ? Colors.transparent : chrome;
 
   /// Selected-tab surface: lifted above the strip.
-  Color get tabSelected => isDark
-      ? Color.lerp(chrome, Colors.white, 0.04)!
-      : Color.lerp(chrome, Colors.white, 0.75)!;
+  Color get tabSelected => hasGradient
+      ? gradientVeil(this)
+      : (isDark
+            ? Color.lerp(chrome, Colors.white, 0.04)!
+            : Color.lerp(chrome, Colors.white, 0.75)!);
 
   /// Address-field resting colour.
-  Color get field =>
-      Color.alphaBlend(ink.withValues(alpha: isDark ? 0.10 : 0.06), chrome);
+  Color get field => hasGradient
+      ? gradientVeil(this)
+      : Color.alphaBlend(ink.withValues(alpha: isDark ? 0.10 : 0.06), chrome);
+
+  /// Secondary text drawn straight on the strip/toolbar. On a gradient theme
+  /// [muted] cannot hold 4.5:1 across every stop, so it is plain ink there.
+  Color get onChromeMuted => hasGradient ? ink : muted;
+
+  /// Address field while it has focus: always opaque, so what is typed never
+  /// sits on a gradient.
+  Color get fieldFocused => hasGradient ? (isDark ? chrome : Colors.white) : chrome;
 
   Color get hover => ink.withValues(alpha: isDark ? 0.12 : 0.08);
   Color get pressed => ink.withValues(alpha: isDark ? 0.20 : 0.14);
@@ -51,8 +64,8 @@ Color glyphColorFor(String host) {
   return HSLColor.fromAHSL(1, hues[h % hues.length], 0.62, 0.46).toColor();
 }
 
-/// Letter tile standing in for a favicon. Fetching favicons from a third
-/// party would tell that party every site you open, so Cinder never does.
+/// The site's real icon when Cinder has fetched it (from the site itself,
+/// never a third-party icon service), otherwise a coloured letter tile.
 class SiteGlyph extends StatelessWidget {
   const SiteGlyph({super.key, required this.host, this.size = 16, this.radius});
 
@@ -63,6 +76,36 @@ class SiteGlyph extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final clean = host.replaceFirst(RegExp(r'^www\.'), '');
+    final r = BorderRadius.circular(radius ?? size * 0.28);
+    return ListenableBuilder(
+      listenable: FaviconService.instance,
+      builder: (context, _) {
+        final bytes = clean.isEmpty ? null : FaviconService.instance.iconFor(clean);
+        if (bytes != null) {
+          return SizedBox(
+            width: size,
+            height: size,
+            child: ClipRRect(
+              borderRadius: r,
+              child: Image.memory(
+                bytes,
+                width: size,
+                height: size,
+                fit: BoxFit.contain,
+                filterQuality: FilterQuality.medium,
+                gaplessPlayback: true,
+                excludeFromSemantics: true,
+                errorBuilder: (_, _, _) => _letterTile(clean, r),
+              ),
+            ),
+          );
+        }
+        return _letterTile(clean, r);
+      },
+    );
+  }
+
+  Widget _letterTile(String clean, BorderRadius r) {
     final letter = clean.isEmpty ? '•' : clean.characters.first.toUpperCase();
     return Container(
       width: size,
@@ -70,7 +113,7 @@ class SiteGlyph extends StatelessWidget {
       alignment: Alignment.center,
       decoration: BoxDecoration(
         color: clean.isEmpty ? Colors.grey : glyphColorFor(clean),
-        borderRadius: BorderRadius.circular(radius ?? size * 0.28),
+        borderRadius: r,
       ),
       child: Text(
         letter,
@@ -344,7 +387,7 @@ class UrlBarFrame extends StatelessWidget {
       duration: const Duration(milliseconds: 120),
       height: height,
       decoration: BoxDecoration(
-        color: focused ? p.toolbar : p.field,
+        color: focused ? p.fieldFocused : p.field,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
           color: focused ? p.accent : Colors.transparent,

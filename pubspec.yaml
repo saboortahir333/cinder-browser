@@ -81,6 +81,7 @@ flutter:
     - assets/newtab/home.css
     - assets/newtab/home.js
     - assets/newtab/cinder-mark.png
+    - assets/brand/ash.png
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

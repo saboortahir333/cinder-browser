@@ -65,6 +65,8 @@ the UI. No telemetry is sent (`lib/services/telemetry_consent.dart`).
 | Private-window data persists | Separate process, temp profile deleted on exit, no cloud writes | Swap/crash dumps are OS-level |
 | **Local DevTools port** | Bound to 127.0.0.1, random ephemeral port per launch, used by the request filter and DevTools panel | **Any local process of the same machine can connect to it** (as with every Chromium `--remote-debugging-port`). Tracked as the main accepted risk of the filtering design; mitigation options: pipe transport (`--remote-debugging-pipe`) if the plugin ever exposes it |
 | Filter-list download reveals "a Cinder user" to list hosts | Fetch is anonymous and weekly | IP address visible to list publishers |
+| Site icons (favicons) leak browsing to an icon service | Icons come from the visited site itself (`lib/services/favicon_service.dart`): the page's declared `<link rel=icon>`, else `/favicon.ico`. No third-party icon service. No cookies, no referrer, 200 KB cap, image magic-number check, no SVG, never over HTTP for an HTTPS page, never a redirect HTTPS→HTTP, never an address on the local network for a public page, kept in memory only | The site (or the CDN it names) sees one extra anonymous GET per host per run |
+| "Clear cookies and site data" over DevTools | Loopback-only endpoint check, http(s) origins only, asks first (`lib/security/site_data.dart`) | Same local-DevTools-port residual as above |
 
 ### Denial of service
 | Threat | Mitigation |

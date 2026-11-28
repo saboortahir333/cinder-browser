@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:saboor_browser/main.dart';
 import 'package:saboor_browser/models/browser_palette.dart';
@@ -159,6 +160,87 @@ void main() {
     await tester.tap(find.text('Add shortcut'));
     await tester.pumpAndSettle();
     expect(find.text('Add Shortcut'), findsOneWidget);
+  });
+
+  testWidgets('menu button opens a Firefox-style panel with Ash and grouped actions', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BrowserShell(palette: palette, onPaletteSelected: _ignorePalette),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Open menu'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Ash has your back'), findsOneWidget);
+    expect(find.text('Cinder account'), findsOneWidget);
+    expect(find.text('New tab'), findsWidgets);
+    expect(find.text('Ctrl+T'), findsOneWidget);
+    expect(find.text('Zoom'), findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
+    expect(find.text('Privacy and security'), findsOneWidget);
+    // The rarely used tools sit behind "More tools" until opened.
+    expect(find.text('Developer tools'), findsNothing);
+    await tester.tap(find.text('More tools'));
+    await tester.pumpAndSettle();
+    expect(find.text('Developer tools'), findsOneWidget);
+    expect(find.text('Compatibility rendering'), findsOneWidget);
+
+    // Escape closes the panel.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Ash has your back'), findsNothing);
+  });
+
+  testWidgets('dismissing the menu banner swaps it for the default-browser row', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BrowserShell(palette: palette, onPaletteSelected: _ignorePalette),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Open menu'));
+    await tester.pumpAndSettle();
+    expect(find.text('Make Cinder your default browser'), findsNothing);
+
+    await tester.tap(find.byTooltip('Dismiss'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ash has your back'), findsNothing);
+    expect(find.text('Make Cinder your default browser'), findsOneWidget);
+  });
+
+  testWidgets('a menu item closes the panel and runs its action', (tester) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: BrowserShell(palette: palette, onPaletteSelected: _ignorePalette),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Open menu'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Themes & wallpapers'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ash has your back'), findsNothing);
+    expect(find.byType(Dialog), findsWidgets);
   });
 
   testWidgets('chrome never makes unverifiable TLS/PQC claims', (
