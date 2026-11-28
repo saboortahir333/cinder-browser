@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust;
 
@@ -123,7 +124,9 @@ class FilterLists {
     try {
       final f = File('${_dir.path}\\$malwareFile');
       if (!await f.exists()) return {};
-      return parseHostFile(await f.readAsString());
+      final text = await f.readAsString();
+      // Tens of thousands of lines: parse off the UI isolate.
+      return await Isolate.run(() => parseHostFile(text));
     } catch (_) {
       return {};
     }

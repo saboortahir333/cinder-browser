@@ -22,6 +22,12 @@ class FuzzySuggestion {
 }
 
 class FuzzySearchEngine {
+  // Compiled once: building these per candidate per keystroke was the bulk
+  // of the cost of typing in the address bar.
+  static final RegExp _schemeWww = RegExp(r'^https?://(www\.)?');
+  static final RegExp _titleSplit = RegExp(r'[\s\.\-_]+');
+  static final RegExp _urlSplit = RegExp(r'[\s\.\-_/\?]+');
+
   static List<FuzzySuggestion> getSuggestions({
     required String query,
     required List<Map<String, dynamic>> bookmarks,
@@ -37,19 +43,19 @@ class FuzzySearchEngine {
     int calculateScore(String text, String targetUrl) {
       final t = text.toLowerCase();
       final u = targetUrl.toLowerCase();
-      final cleanUrl = u.replaceAll(RegExp(r'^https?://(www\.)?'), '');
+      final cleanUrl = u.replaceAll(_schemeWww, '');
 
       if (t == clean || u == clean || cleanUrl == clean) return 1000;
       if (t.startsWith(clean) || u.startsWith(clean) || cleanUrl.startsWith(clean)) {
         return 500;
       }
 
-      final words = t.split(RegExp(r'[\s\.\-_]+'));
+      final words = t.split(_titleSplit);
       for (final w in words) {
         if (w.startsWith(clean)) return 350;
       }
 
-      final urlWords = cleanUrl.split(RegExp(r'[\s\.\-_/\?]+'));
+      final urlWords = cleanUrl.split(_urlSplit);
       for (final w in urlWords) {
         if (w.startsWith(clean)) return 300;
       }

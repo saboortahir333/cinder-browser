@@ -610,28 +610,29 @@ class _BrowserShellState extends State<BrowserShell>
   static const bool _shieldsCompiledOut = bool.fromEnvironment('CINDER_NO_SHIELDS');
 
   Future<void> _startShields() async {
-    if (_shieldsCompiledOut) {
-      if (!_shieldsReady.isCompleted) _shieldsReady.complete();
-      return;
-    }
     try {
       _requestPolicy.httpsOnly = await PrefsStore.instance.getBool('shield_https_only') ?? true;
       _requestPolicy.blockTrackers = await PrefsStore.instance.getBool('shield_trackers') ?? true;
       _requestPolicy.blockMalware = await PrefsStore.instance.getBool('shield_malware') ?? true;
-      _requestPolicy.malwareHosts = await _filterLists.loadCached();
       _requestPolicy.matcher = (url, src, type) =>
           rust_adblock.adblockShouldBlock(url: url, sourceUrl: src, requestType: type);
+      // A tiny built-in rule set first (milliseconds), so the filter can attach
+      // and the first page can start right away. The big cached lists load in
+      // the background below and take over when ready.
+      await rust_adblock.adblockLoad(lists: [FilterLists.builtIn]);
       await _webviewUp.future.timeout(const Duration(seconds: 10), onTimeout: () {});
       await _syncRequestFilter();
-      if (!_shieldsReady.isCompleted) _shieldsReady.complete();
-      if (await _filterLists.refreshIfStale() && mounted) {
-        _requestPolicy.malwareHosts = await _filterLists.loadCached();
-      }
     } catch (_) {
       // Shields degrade silently; browsing keeps working.
     } finally {
       if (!_shieldsReady.isCompleted) _shieldsReady.complete();
     }
+    try {
+      _requestPolicy.malwareHosts = await _filterLists.loadCached();
+      if (await _filterLists.refreshIfStale() && mounted) {
+        _requestPolicy.malwareHosts = await _filterLists.loadCached();
+      }
+    } catch (_) {}
   }
 
   // ----- performance monitor -------------------------------------------------
@@ -714,6 +715,23 @@ class _BrowserShellState extends State<BrowserShell>
       if (index >= 0 && mounted) await _closeTab(index);
     }
   }
+
+  /// Developer aid: `CINDER_PERF_DUMP=<file>` records frame/input/load stats
+  /// and rewrites that file every few seconds. Off unless the variable is set.
+  void _startPerfDumpIfRequested() {
+    final path = Platform.environment['CINDER_PERF_DUMP'];
+    if (path == null || path.isEmpty || _isPrivate) return;
+    final probe = PerfProbe.instance;
+    probe.devtoolsPort = AppServices.launch.devToolsPort;
+    probe.start();
+    _perfDumpTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      try {
+        File(path).writeAsStringSync(const JsonEncoder.withIndent(' ').convert(probe.buildReport()));
+      } catch (_) {}
+    });
+  }
+
+  Timer? _perfDumpTimer;
 
   bool get _anyShieldOn =>
       _requestPolicy.httpsOnly || _requestPolicy.blockTrackers || _requestPolicy.blockMalware;
@@ -901,6 +919,7 @@ class _BrowserShellState extends State<BrowserShell>
     unawaited(_initExtensions());
     unawaited(_sitePerms.load());
     unawaited(_startShields());
+    _startPerfDumpIfRequested();
     // Fetch download history from Supabase (Zero local SQLite / disk cache)
     unawaited(DownloadService.instance.initialize());
 
@@ -3130,6 +3149,7 @@ class _BrowserShellState extends State<BrowserShell>
     _urlController.dispose();
     _urlFocusNode.dispose();
     _shellFocusNode.dispose();
+    _perfDumpTimer?.cancel();
     _requestFilter?.dispose();
     unawaited(_devToolsController?.dispose() ?? Future<void>.value());
     for (final tab in _tabs) {

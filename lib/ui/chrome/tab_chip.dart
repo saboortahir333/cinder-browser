@@ -243,7 +243,9 @@ class _TabChipState extends State<TabChip> {
                                       ? 'New tab'
                                       : widget.title,
                                   maxLines: 1,
-                                  overflow: TextOverflow.fade,
+                                  // Not TextOverflow.fade: its shader layer made the
+                                  // GPU present stall ~300 ms on every repaint.
+                                  overflow: TextOverflow.ellipsis,
                                   softWrap: false,
                                   style: TextStyle(
                                     fontSize: 12.5,
@@ -547,7 +549,17 @@ class _SelectedTabPainter extends CustomPainter {
       ..close();
 
     // Soft lift above the strip.
-    canvas.drawShadow(body, Colors.black.withValues(alpha: 0.35), 2.5, false);
+    // (Not canvas.drawShadow: on this concave path it costs ~300 ms of GPU/CPU
+    // work whenever the raster cache rebuilds. Two flat offset copies read the
+    // same at 2 px of lift and cost nothing.)
+    canvas.drawPath(
+      body.shift(const Offset(0, -1)),
+      Paint()..color = Colors.black.withValues(alpha: 0.10),
+    );
+    canvas.drawPath(
+      body.shift(const Offset(0, -2)),
+      Paint()..color = Colors.black.withValues(alpha: 0.05),
+    );
     canvas.drawPath(body, Paint()..color = fill);
 
     // Outline on the sides and top only: the bottom must stay open so the tab
