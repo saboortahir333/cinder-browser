@@ -6,7 +6,18 @@ import 'package:webview_flutter_windows/webview_flutter_windows.dart';
 
 import '../models/download_item.dart';
 import 'app_services.dart';
+import '../utils/download_errors.dart';
 import '../utils/download_paths.dart';
+
+/// What happened to a download, for the UI to announce.
+enum DownloadPhase { started, completed, failed }
+
+/// A download changed state in a way the user should be told about.
+class DownloadNotice {
+  const DownloadNotice(this.item, this.phase);
+  final DownloadItem item;
+  final DownloadPhase phase;
+}
 
 class DownloadService {
   DownloadService._();
@@ -17,7 +28,13 @@ class DownloadService {
   final Map<String, DateTime> _lastCloudSync = {};
   final ValueNotifier<int> activeDownloadsCount = ValueNotifier<int>(0);
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
+  final StreamController<DownloadNotice> _notices =
+      StreamController<DownloadNotice>.broadcast();
   int _nextDownloadId = 0;
+
+  /// Started / finished / failed announcements (for the "Downloading ..." and
+  /// "Downloaded ..." messages). Progress ticks are not announced.
+  Stream<DownloadNotice> get notices => _notices.stream;
 
   List<DownloadItem> get items => List.unmodifiable(_items);
 
@@ -87,7 +104,7 @@ class DownloadService {
       final filename = _filenameFromPath(path);
       item = DownloadItem(
         id: 'webview_${now.microsecondsSinceEpoch}_${_nextDownloadId++}',
-        url: event.url,
+        url: displayUrlForDownload(event.url),
         filename: filename.isEmpty
             ? downloadFilenameFromUrl(event.url)
             : filename,
@@ -101,10 +118,12 @@ class DownloadService {
       if (path.isNotEmpty) _itemsByPath[path] = item;
       _lastCloudSync[item.id] = now;
       unawaited(_syncToCloud(item));
+      _notices.add(DownloadNotice(item, DownloadPhase.started));
     } else {
+      final shownUrl = displayUrlForDownload(event.url);
       item ??= _items.firstWhereOrNull(
         (candidate) =>
-            candidate.url == event.url &&
+            candidate.url == shownUrl &&
             candidate.status == DownloadStatus.downloading,
       );
       if (item == null) return;
@@ -126,6 +145,20 @@ class DownloadService {
       item.speedBytesPerSec = 0;
       _lastCloudSync.remove(item.id);
       unawaited(_syncToCloud(item));
+      _notices.add(DownloadNotice(item, DownloadPhase.completed));
+    } else if (event.kind == WebviewDownloadEventKind.downloadInterrupted) {
+      // Blocked, failed or cancelled: it will not finish, so it must not stay
+      // in the "downloading" state (a spinner that never ends).
+      final why = describeDownloadInterruption(event.interruptReason);
+      item.status = why.cancelled
+          ? DownloadStatus.cancelled
+          : DownloadStatus.failed;
+      item.errorMessage = why.message;
+      item.completedAt = now;
+      item.speedBytesPerSec = 0;
+      _lastCloudSync.remove(item.id);
+      unawaited(_syncToCloud(item));
+      _notices.add(DownloadNotice(item, DownloadPhase.failed));
     } else if (event.kind == WebviewDownloadEventKind.downloadProgress &&
         now.difference(_lastCloudSync[item.id] ?? DateTime(0)).inMilliseconds >=
             1500) {

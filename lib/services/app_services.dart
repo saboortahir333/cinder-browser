@@ -1,4 +1,5 @@
 import 'package:saboor_browser/browser/search_engines.dart';
+import 'package:saboor_browser/passwords/password_manager.dart';
 import 'package:saboor_browser/services/account_service.dart';
 import 'package:saboor_browser/services/cloud_store.dart';
 
@@ -23,6 +24,10 @@ class AppServices {
 
   /// Test hook.
   static void overrideCloud(CloudStore store) => _cloud = store;
+
+  /// The open password vault of this window (null in private windows, and
+  /// until it has loaded). Set and cleared by the browser shell.
+  static PasswordManager? passwords;
 
   /// Chosen search engine (loaded from settings; default until then).
   static SearchEngine searchEngine = SearchEngines.defaultEngine;

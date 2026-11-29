@@ -4,6 +4,7 @@ A Windows desktop browser built with Flutter and Microsoft Edge WebView2.
 
 * Private windows and separate profiles (separate processes, temp-only data)
 * End-to-end encrypted sync of bookmarks, history and settings (Supabase)
+* Password manager and autofill: save, fill, generate, import/export, encrypted sync ([docs/passwords.md](docs/passwords.md))
 * Manifest V3 extensions (content scripts, toolbar popups, permission prompts)
 * Firefox-style UI, high-contrast and keyboard-only support
 * HTTPS-only mode, tracker and ad blocking, per-site permission prompts

@@ -132,9 +132,28 @@ class AccountService extends ChangeNotifier implements VaultKeySource {
     }
   }
 
+  /// Features that sync their own data register here to push their last
+  /// changes while the vault key is still available. Runs before a sign-out
+  /// wipes anything; best effort and bounded, so an offline sign-out is never
+  /// blocked.
+  final List<Future<void> Function()> beforeSignOut = [];
+
+  final StreamController<void> _signedOut = StreamController<void>.broadcast();
+
+  /// Fires after a deliberate sign-out (not when the app merely starts
+  /// offline), once the key has been wiped.
+  Stream<void> get onSignedOut => _signedOut.stream;
+
   /// Signs out and wipes every secret held for this user on this device.
   Future<void> signOut() async {
     final uid = userId;
+    for (final hook in List.of(beforeSignOut)) {
+      try {
+        await hook().timeout(const Duration(seconds: 6));
+      } catch (_) {
+        // A failed last sync must not keep the user signed in.
+      }
+    }
     _wipeKey();
     _bundle = null;
     if (uid != null) await _cache.clear(uid);
@@ -144,6 +163,7 @@ class AccountService extends ChangeNotifier implements VaultKeySource {
       // Session is dropped locally even if the network call fails.
     }
     _setState(AccountState.guest);
+    _signedOut.add(null);
   }
 
   /// First-time vault creation. Returns the recovery key to show once.

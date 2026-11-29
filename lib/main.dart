@@ -12,6 +12,8 @@ import 'package:flutter/services.dart';
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
 import 'package:saboor_browser/ui/chrome/tab_chip.dart';
 import 'package:saboor_browser/ui/chrome/panels.dart';
+import 'package:saboor_browser/ui/chrome/fullscreen_ui.dart';
+import 'package:saboor_browser/ui/chrome/window_chrome.dart';
 import 'package:saboor_browser/security/site_data.dart';
 import 'package:saboor_browser/diagnostics/perf_benchmark.dart';
 import 'package:saboor_browser/diagnostics/perf_hud.dart';
@@ -29,7 +31,10 @@ import 'package:saboor_browser/models/browser_wallpaper.dart';
 import 'package:saboor_browser/models/download_item.dart';
 import 'package:saboor_browser/models/fuzzy_suggestion.dart';
 import 'package:saboor_browser/browser/find_in_page.dart';
+import 'package:saboor_browser/browser/load_errors.dart';
 import 'package:saboor_browser/browser/page_zoom.dart';
+import 'package:saboor_browser/browser/fullscreen_policy.dart';
+import 'package:saboor_browser/browser/popup_policy.dart';
 import 'package:saboor_browser/browser/search_engines.dart';
 import 'package:saboor_browser/browser/session_model.dart';
 import 'package:saboor_browser/browser/url_policy.dart';
@@ -53,12 +58,21 @@ import 'package:saboor_browser/ui/extensions/extensions_manager.dart';
 import 'package:saboor_browser/services/history_service.dart';
 import 'package:saboor_browser/services/settings_sync_service.dart';
 import 'package:saboor_browser/utils/constants.dart';
+import 'package:saboor_browser/utils/download_paths.dart';
 import 'package:saboor_browser/security/site_permissions.dart';
 import 'package:saboor_browser/ui/site_permissions_ui.dart';
 import 'package:saboor_browser/security/filter_lists.dart';
 import 'package:saboor_browser/security/request_filter.dart';
 import 'package:saboor_browser/security/request_policy.dart';
 import 'package:saboor_browser/security/page_messages.dart';
+import 'package:saboor_browser/passwords/page_bridge.dart';
+import 'package:saboor_browser/passwords/password_manager.dart';
+import 'package:saboor_browser/passwords/password_origin.dart';
+import 'package:saboor_browser/passwords/password_shell_controller.dart';
+import 'package:saboor_browser/passwords/vault_entry.dart';
+import 'package:saboor_browser/ui/passwords/login_suggestion_popup.dart';
+import 'package:saboor_browser/ui/passwords/password_manager_dialog.dart';
+import 'package:saboor_browser/ui/passwords/save_password_bubble.dart';
 import 'package:saboor_browser/services/search_suggest_service.dart';
 import 'package:saboor_browser/services/favicon_service.dart';
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust_adblock;
@@ -403,7 +417,40 @@ class _BrowserTab {
   StreamSubscription<HistoryChanged>? historySubscription;
   StreamSubscription<WebErrorStatus>? errorSubscription;
   StreamSubscription<WebviewDownloadEvent>? downloadSubscription;
+  StreamSubscription<WebviewNewWindowEvent>? newWindowSubscription;
   StreamSubscription<dynamic>? webMessageSubscription;
+  StreamSubscription<bool>? fullscreenSubscription;
+
+  /// The page asked to be full screen (a video, a game, a slide deck).
+  bool pageFullscreen = false;
+
+  /// Secrets of this tab's login script (see [PasswordPageBridge]).
+  PasswordPageBridge? passwordBridge;
+
+  /// The tab whose link or script asked for this one (target=_blank,
+  /// window.open), if any.
+  String? openerTabId;
+
+  /// A page was actually shown here, as opposed to the address turning into a
+  /// file download (which never replaces the blank page).
+  bool hasCommittedPage = false;
+
+  /// Transfers this tab's WebView2 is still running.
+  int activeDownloads = 0;
+
+  /// When a download last started in this tab.
+  DateTime? lastDownloadStartedAt;
+
+  /// The tab was a pop-up that only started a download: it is out of the tab
+  /// strip, kept alive until the transfer ends (the transfer belongs to its
+  /// WebView2, and closing that would stop the progress reports).
+  bool retiredForDownload = false;
+
+  /// When the user was last told a pop-up was blocked on this tab.
+  DateTime? lastPopupNoticeAt;
+
+  /// Recent pop-up tabs opened for this tab, to stop a page flooding the strip.
+  final List<DateTime> popupOpenTimes = [];
   Future<void>? initialization;
   String url = '';
   String title = 'New tab';
@@ -426,7 +473,11 @@ class _BrowserTab {
     await historySubscription?.cancel();
     await errorSubscription?.cancel();
     await downloadSubscription?.cancel();
+    await newWindowSubscription?.cancel();
     await webMessageSubscription?.cancel();
+    await fullscreenSubscription?.cancel();
+    fullscreenSubscription = null;
+    newWindowSubscription = null;
     urlSubscription = null;
     titleSubscription = null;
     loadingSubscription = null;
@@ -434,6 +485,28 @@ class _BrowserTab {
     errorSubscription = null;
     downloadSubscription = null;
     webMessageSubscription = null;
+  }
+
+  /// Stops every UI-facing listener but the download one, for a tab that only
+  /// lives on to finish a transfer.
+  Future<void> releaseUiSubscriptions() async {
+    await urlSubscription?.cancel();
+    await titleSubscription?.cancel();
+    await loadingSubscription?.cancel();
+    await historySubscription?.cancel();
+    await errorSubscription?.cancel();
+    await newWindowSubscription?.cancel();
+    await webMessageSubscription?.cancel();
+    await fullscreenSubscription?.cancel();
+    urlSubscription = null;
+    titleSubscription = null;
+    loadingSubscription = null;
+    historySubscription = null;
+    errorSubscription = null;
+    newWindowSubscription = null;
+    webMessageSubscription = null;
+    fullscreenSubscription = null;
+    pageFullscreen = false;
   }
 
   /// Releases the WebView2 (renderer process memory) but keeps the tab's
@@ -483,6 +556,21 @@ class _BrowserShellState extends State<BrowserShell>
   /// Everything else (theme, wallpaper, shortcuts, flags): memory + cloud.
   final PrefsStore _prefs = PrefsStore.instance;
   final TextEditingController _urlController = TextEditingController();
+  /// Pop-up tabs that only started a download, alive until it finishes.
+  final List<_BrowserTab> _downloadTabs = [];
+  StreamSubscription<DownloadNotice>? _downloadNoticeSubscription;
+
+  // Full screen: F11 (browser) and a page's own request. See
+  // lib/browser/fullscreen_policy.dart.
+  bool _browserFullscreen = false;
+  bool _windowFullscreen = false;
+  bool _fullscreenSyncQueued = false;
+  bool _chromeRevealed = false;
+  bool _pointerOverRevealedChrome = false;
+  Timer? _chromeHideTimer;
+  FullscreenHint _shownHint = FullscreenHint.none;
+  String? _hintText;
+  Timer? _hintTimer;
   final FocusNode _urlFocusNode = FocusNode();
   // The new-tab page has its own search box: it must not mirror the address bar.
   final TextEditingController _startSearchController = TextEditingController();
@@ -806,7 +894,21 @@ class _BrowserShellState extends State<BrowserShell>
   );
 
   /// An HTTPS-only upgrade failed to load: let the user decide about HTTP.
-  Future<void> _offerInsecureFallback(_BrowserTab tab) async {
+  Future<void> _offerInsecureFallback(_BrowserTab tab, WebErrorStatus error) async {
+    if (error == WebErrorStatus.connectionAborted) {
+      // A navigation that turned into a download is reported like this, and
+      // the download event can arrive just after it: let it, then decide.
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      if (!mounted) return;
+    }
+    if (tab.retiredForDownload ||
+        !loadErrorMayMeanNoHttps(
+          error: error,
+          now: DateTime.now(),
+          lastDownloadStartedAt: tab.lastDownloadStartedAt,
+        )) {
+      return;
+    }
     final u = Uri.tryParse(tab.url);
     if (u == null || u.scheme != 'https') return;
     final host = u.host.toLowerCase();
@@ -1002,6 +1104,7 @@ class _BrowserShellState extends State<BrowserShell>
     _scheduleMidnightRefresh();
     unawaited(_loadWallpaper());
     unawaited(_loadCompatPreference());
+    _passwordsFuture = _openPasswords();
     unawaited(
       _createTab(
         url: AppServices.launch.startUrl,
@@ -1019,6 +1122,9 @@ class _BrowserShellState extends State<BrowserShell>
     _startPerfDumpIfRequested();
     // Fetch download history from Supabase (Zero local SQLite / disk cache)
     unawaited(DownloadService.instance.initialize());
+    _downloadNoticeSubscription = DownloadService.instance.notices.listen(
+      _onDownloadNotice,
+    );
 
     _urlController.addListener(_onUrlTextChanged);
     _urlFocusNode.addListener(_onUrlFocusChanged);
@@ -2398,7 +2504,21 @@ class _BrowserShellState extends State<BrowserShell>
                                                     size: 18,
                                                   ),
                                                 )
-                                              else
+                                              else ...[
+                                                if (item.status ==
+                                                    DownloadStatus.completed)
+                                                  IconButton(
+                                                    tooltip: 'Show in folder',
+                                                    icon: Icon(
+                                                      Icons
+                                                          .folder_open_rounded,
+                                                      color: _palette.muted,
+                                                      size: 18,
+                                                    ),
+                                                    onPressed: () => unawaited(
+                                                      _revealDownload(item),
+                                                    ),
+                                                  ),
                                                 IconButton(
                                                   tooltip: 'Delete Record',
                                                   icon: Icon(
@@ -2416,6 +2536,7 @@ class _BrowserShellState extends State<BrowserShell>
                                                     refreshDialog(() {});
                                                   },
                                                 ),
+                                              ],
                                             ],
                                           ),
                                           if (isDownloading) ...[
@@ -2463,10 +2584,15 @@ class _BrowserShellState extends State<BrowserShell>
                                               ),
                                             ),
                                           ] else if (item.status ==
-                                              DownloadStatus.failed) ...[
+                                                  DownloadStatus.failed ||
+                                              item.status ==
+                                                  DownloadStatus.cancelled) ...[
                                             const SizedBox(height: 4),
                                             Text(
-                                              'Failed: ${item.errorMessage ?? "Unknown error"}',
+                                              item.status ==
+                                                      DownloadStatus.cancelled
+                                                  ? 'Cancelled'
+                                                  : 'Failed: ${item.errorMessage ?? "Unknown error"}',
                                               style: const TextStyle(
                                                 color: Colors.redAccent,
                                                 fontSize: 11,
@@ -3232,6 +3358,10 @@ class _BrowserShellState extends State<BrowserShell>
       _refreshBackgroundIfNewDay();
       _scheduleMidnightRefresh();
     }
+    if (state == AppLifecycleState.detached) {
+      // Leaving: take a copied password off the clipboard and save the vault.
+      unawaited(_passwords?.shutdown());
+    }
   }
 
   static DateTime _dateOnly(DateTime value) =>
@@ -3263,6 +3393,17 @@ class _BrowserShellState extends State<BrowserShell>
     WidgetsBinding.instance.removeObserver(this);
     _midnightTimer?.cancel();
     AppServices.account.removeListener(_onAccountChanged);
+    unawaited(_downloadNoticeSubscription?.cancel());
+    unawaited(_pwNoticeSub?.cancel());
+    _pw?.removeListener(_onPasswordsChanged);
+    _pw?.dispose();
+    final passwords = _passwords;
+    if (passwords != null) {
+      AppServices.passwords = null;
+      unawaited(passwords.shutdown().whenComplete(passwords.dispose));
+    }
+    _chromeHideTimer?.cancel();
+    _hintTimer?.cancel();
     _sessionSaveTimer?.cancel();
     _sleepTimer?.cancel();
     _benchmarkCancelled = true;
@@ -3274,7 +3415,7 @@ class _BrowserShellState extends State<BrowserShell>
     if (_isPrivate) {
       // Dispose every web view first so the engine releases its files.
       unawaited(() async {
-        for (final tab in _tabs) {
+        for (final tab in [..._tabs, ..._downloadTabs]) {
           await tab.dispose();
         }
         await _cleanUpPrivateProfile();
@@ -3291,7 +3432,7 @@ class _BrowserShellState extends State<BrowserShell>
     _perfDumpTimer?.cancel();
     _requestFilter?.dispose();
     unawaited(_devToolsController?.dispose() ?? Future<void>.value());
-    for (final tab in _tabs) {
+    for (final tab in [..._tabs, ..._downloadTabs]) {
       unawaited(tab.dispose());
     }
     super.dispose();
@@ -3300,8 +3441,9 @@ class _BrowserShellState extends State<BrowserShell>
   Future<void> _createTab({
     String? url,
     NavSource source = NavSource.omnibox,
+    String? openerTabId,
   }) async {
-    final tab = _BrowserTab();
+    final tab = _BrowserTab()..openerTabId = openerTabId;
     setState(() {
       _tabs.add(tab);
       _activeTabIndex = _tabs.length - 1;
@@ -3311,6 +3453,187 @@ class _BrowserShellState extends State<BrowserShell>
     await tab.initialization;
     if (url != null && mounted) await _navigate(url, source: source);
     _scheduleSessionSave();
+  }
+
+  // ----- downloads and pop-ups ----------------------------------------------
+
+  /// A tab's WebView2 reported a download event: record it, and keep a pop-up
+  /// tab that only started a download from lingering as an empty tab.
+  void _onTabDownloadEvent(_BrowserTab tab, WebviewDownloadEvent event) {
+    DownloadService.instance.handleWebviewDownloadEvent(event);
+    switch (event.kind) {
+      case WebviewDownloadEventKind.downloadStarted:
+        tab.activeDownloads++;
+        tab.lastDownloadStartedAt = DateTime.now();
+        // A "Download" link that opens a new window leaves that window empty
+        // once the file starts arriving: take it out of the strip like other
+        // browsers close it, but keep it alive until the transfer is over.
+        if (tab.openerTabId != null && !tab.hasCommittedPage) {
+          unawaited(_retireDownloadTab(tab));
+        }
+      case WebviewDownloadEventKind.downloadCompleted ||
+          WebviewDownloadEventKind.downloadInterrupted:
+        if (tab.activeDownloads > 0) tab.activeDownloads--;
+        if (tab.retiredForDownload && tab.activeDownloads == 0) {
+          unawaited(_releaseDownloadTab(tab));
+        }
+      case WebviewDownloadEventKind.downloadProgress:
+        break;
+    }
+  }
+
+  Future<void> _retireDownloadTab(_BrowserTab tab) async {
+    final index = _tabs.indexOf(tab);
+    // Never leave the strip empty.
+    if (index < 0 || _tabs.length < 2 || tab.retiredForDownload) return;
+    tab.retiredForDownload = true;
+    final wasActive = identical(_activeTab, tab);
+    _tabs.removeAt(index);
+    _downloadTabs.add(tab);
+    if (wasActive) {
+      final opener = _tabs.indexWhere((t) => t.id == tab.openerTabId);
+      _activeTabIndex = opener >= 0
+          ? opener
+          : max(0, min(index - 1, _tabs.length - 1));
+    } else if (index < _activeTabIndex) {
+      _activeTabIndex--;
+    }
+    if (_activeTabIndex >= _tabs.length) _activeTabIndex = _tabs.length - 1;
+    final next = _tabs[_activeTabIndex];
+    _urlController.text = next.savedUrl;
+    if (mounted) setState(() {});
+    await tab.releaseUiSubscriptions();
+    if (next.sleeping) unawaited(_wakeTab(next));
+    _scheduleSessionSave();
+  }
+
+  Future<void> _releaseDownloadTab(_BrowserTab tab) async {
+    if (!_downloadTabs.remove(tab)) return;
+    // Let the last events (completion, history) be delivered first.
+    await Future<void>.delayed(const Duration(seconds: 1));
+    await tab.dispose();
+  }
+
+  /// A page asked for a new window (target=_blank, window.open, ...). A click
+  /// opens it as a tab; a script doing it on its own is held back.
+  void _onNewWindowRequested(_BrowserTab tab, WebviewNewWindowEvent request) {
+    if (!mounted || tab.retiredForDownload) return;
+    final decision = decidePopup(
+      url: request.url,
+      userInitiated: request.isUserInitiated,
+    );
+    switch (decision.action) {
+      case PopupAction.openInTab:
+        unawaited(_openPopupTab(tab, decision.url));
+      case PopupAction.blockedPopup:
+        _showPopupBlocked(tab, decision.url);
+      case PopupAction.ignore:
+        if (request.isUserInitiated && decision.reason != null) {
+          _showBlocked(decision.reason);
+        }
+    }
+  }
+
+  Future<void> _openPopupTab(_BrowserTab opener, String url) async {
+    // One click cannot flood the tab strip.
+    final now = DateTime.now();
+    opener.popupOpenTimes.removeWhere(
+      (t) => now.difference(t) > const Duration(seconds: 3),
+    );
+    if (opener.popupOpenTimes.length >= 3) return;
+    opener.popupOpenTimes.add(now);
+    await _createTab(url: url, source: NavSource.link, openerTabId: opener.id);
+  }
+
+  void _showPopupBlocked(_BrowserTab tab, String url) {
+    if (!identical(_activeTab, tab)) return;
+    final now = DateTime.now();
+    final last = tab.lastPopupNoticeAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 10)) {
+      return;
+    }
+    tab.lastPopupNoticeAt = now;
+    final host = Uri.tryParse(url)?.host ?? '';
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            host.isEmpty ? 'Blocked a pop-up.' : 'Blocked a pop-up to $host.',
+          ),
+          action: SnackBarAction(
+            label: 'Open',
+            onPressed: () => unawaited(_openPopupTab(tab, url)),
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+  }
+
+  /// "Downloading ...", "Downloaded ..." and failures, so a download that
+  /// started is never silent.
+  void _onDownloadNotice(DownloadNotice notice) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    final item = notice.item;
+    Widget label(String text) =>
+        Text(text, maxLines: 1, overflow: TextOverflow.ellipsis);
+    final bar = switch (notice.phase) {
+      DownloadPhase.started => SnackBar(
+        content: label('Downloading ${item.filename}'),
+        action: SnackBarAction(
+          label: 'Show',
+          onPressed: () => unawaited(_showDownloadsDialog()),
+        ),
+        duration: const Duration(seconds: 4),
+      ),
+      DownloadPhase.completed => SnackBar(
+        content: label('Downloaded ${item.filename}'),
+        action: SnackBarAction(
+          label: 'Show in folder',
+          onPressed: () => unawaited(_revealDownload(item)),
+        ),
+        duration: const Duration(seconds: 7),
+      ),
+      DownloadPhase.failed => SnackBar(
+        content: label(
+          '${item.filename}: ${item.errorMessage ?? 'The download did not finish.'}',
+        ),
+        action: SnackBarAction(
+          label: 'Downloads',
+          onPressed: () => unawaited(_showDownloadsDialog()),
+        ),
+        duration: const Duration(seconds: 8),
+      ),
+    };
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(bar);
+  }
+
+  /// Opens Explorer with a finished download selected.
+  Future<void> _revealDownload(DownloadItem item) async {
+    final path = item.localPath;
+    String? problem;
+    if (path.isEmpty || !File(path).existsSync()) {
+      problem = 'That file is no longer there.';
+    } else {
+      try {
+        await Process.start(
+          'explorer.exe',
+          explorerSelectArgs(path),
+          mode: ProcessStartMode.detached,
+        );
+      } catch (_) {
+        problem = 'Could not open the folder.';
+      }
+    }
+    if (problem != null && mounted) {
+      ScaffoldMessenger.maybeOf(context)
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(problem)));
+    }
   }
 
   void _showBlocked(String? reason) {
@@ -3342,11 +3665,27 @@ class _BrowserShellState extends State<BrowserShell>
       await tab.controller.setDefaultContextMenusEnabled(false);
       await tab.controller.setPopupWindowPolicy(WebviewPopupWindowPolicy.deny);
       tab.downloadSubscription = tab.controller.onDownloadEvent.listen(
-        DownloadService.instance.handleWebviewDownloadEvent,
+        (event) => _onTabDownloadEvent(tab, event),
       );
+      tab.newWindowSubscription = tab.controller.onNewWindowRequested.listen(
+        (request) => _onNewWindowRequested(tab, request),
+      );
+      tab.fullscreenSubscription = tab.controller.containsFullScreenElementChanged
+          .listen((on) => _onTabFullscreenChanged(tab, on));
       await tab.controller.addScriptToExecuteOnDocumentCreated(
         _contextMenuScript,
       );
+      final passwords = await _passwordsFuture?.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => null,
+      );
+      if (passwords != null) {
+        final bridge = passwords.newBridge();
+        tab.passwordBridge = bridge;
+        await tab.controller.addScriptToExecuteOnDocumentCreated(
+          bridge.contentScript,
+        );
+      }
       tab.webMessageSubscription = tab.controller.webMessage.listen(
         (message) => _onPageMessage(tab, message),
         onError: (_) {},
@@ -3356,7 +3695,9 @@ class _BrowserShellState extends State<BrowserShell>
 
       tab.urlSubscription = tab.controller.url.listen((url) {
         tab.url = url;
+        _pw?.pageNavigated(tab.id);
         tab.error = null;
+        if (url.isNotEmpty && url != 'about:blank') tab.hasCommittedPage = true;
         unawaited(_applyZoomForUrl(tab, url));
         _scheduleSessionSave();
         if (identical(_activeTab, tab) && mounted) {
@@ -3412,7 +3753,7 @@ class _BrowserShellState extends State<BrowserShell>
         if (!mounted) return;
         tab.error = 'Page load failed: ${error.name}';
         setState(() {});
-        unawaited(_offerInsecureFallback(tab));
+        unawaited(_offerInsecureFallback(tab, error));
       });
 
       if (mounted) setState(() {});
@@ -3450,9 +3791,224 @@ class _BrowserShellState extends State<BrowserShell>
 })();
 ''';
 
+  // ----- password manager ---------------------------------------------------
+
+  PasswordManager? _passwords;
+  PasswordShellController? _pw;
+  Future<PasswordManager?>? _passwordsFuture;
+  StreamSubscription<String>? _pwNoticeSub;
+  final GlobalKey _overlayStackKey = GlobalKey();
+  String? _pwSyncedTabId;
+
+  /// Opens the password vault (not in private windows: nothing is saved or
+  /// filled there).
+  Future<PasswordManager?> _openPasswords() async {
+    if (_isPrivate) return null;
+    try {
+      final manager = await PasswordManager.open(
+        profileId: AppServices.launch.profileId,
+        account: AppServices.account,
+        cloud: AppServices.cloud,
+      );
+      if (!mounted) {
+        manager.dispose();
+        return null;
+      }
+      final controller = PasswordShellController(manager)
+        ..activeTabChanged(_activeTab?.id)
+        ..addListener(_onPasswordsChanged);
+      _pwNoticeSub = controller.notices.listen(_onPasswordNotice);
+      AppServices.passwords = manager;
+      setState(() {
+        _passwords = manager;
+        _pw = controller;
+      });
+      return manager;
+    } catch (error) {
+      debugPrint('Password manager unavailable: ${error.runtimeType}');
+      return null;
+    }
+  }
+
+  void _onPasswordsChanged() {
+    if (mounted) _scheduleRebuild();
+  }
+
+  void _onPasswordNotice(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(text), duration: const Duration(seconds: 4)),
+      );
+  }
+
+  TabPasswordContext _passwordContext(_BrowserTab tab, PasswordPageBridge bridge) {
+    return TabPasswordContext(
+      tabId: tab.id,
+      bridge: bridge,
+      url: () => tab.url,
+      zoom: () => tab.zoom,
+      runScript: (js) => tab.controller.executeScript(js),
+      isActive: () => identical(_activeTab, tab),
+    );
+  }
+
+  Future<void> _showPasswords({String query = ''}) async {
+    final manager = _passwords;
+    if (manager == null || !mounted) return;
+    await showPasswordManager(
+      context,
+      palette: _palette,
+      manager: manager,
+      initialQuery: query,
+      onOpenAccount: () => unawaited(showAccountDialog(context, _palette)),
+    );
+  }
+
+  bool _passwordKeyVisible(_BrowserTab tab) {
+    final manager = _passwords;
+    if (manager == null || tab.url.isEmpty || tab.passwordBridge == null) {
+      return false;
+    }
+    return manager.vault.loginsForPage(tab.url).isNotEmpty;
+  }
+
+  /// The key button in the address bar: the saved logins for this site.
+  Future<void> _showSitePasswords(_BrowserTab tab) async {
+    final manager = _passwords;
+    final controller = _pw;
+    final bridge = tab.passwordBridge;
+    final anchor = _anchorRect(_addressBarKey);
+    if (manager == null || controller == null || bridge == null || anchor == null) {
+      return;
+    }
+    final logins = manager.vault.loginsForPage(tab.url);
+    if (logins.isEmpty) return;
+    final choice = await showAnchoredPanel<Object>(
+      context,
+      anchor: anchor,
+      alignRight: true,
+      width: 340,
+      palette: _palette,
+      label: 'Saved passwords for this site',
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final e in logins.take(8))
+              PanelRow(
+                palette: _palette,
+                icon: Icons.person_outline_rounded,
+                label: e.username.isEmpty ? 'No user name' : e.username,
+                value: 'Fill',
+                onTap: () => Navigator.pop(ctx, e),
+              ),
+            PanelDivider(_palette),
+            PanelRow(
+              palette: _palette,
+              icon: Icons.key_rounded,
+              label: 'Manage passwords…',
+              onTap: () => Navigator.pop(ctx, 'manage'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'manage') {
+      await _showPasswords(query: PasswordOrigin.label(PasswordOrigin.of(tab.url) ?? ''));
+    } else if (choice is VaultEntry) {
+      await controller.fillLogin(_passwordContext(tab, bridge), choice);
+    }
+  }
+
+  /// The drop-down under a login field and the "Save password?" bubble.
+  List<Widget> _buildPasswordOverlays() {
+    final controller = _pw;
+    if (controller == null) return const [];
+    final out = <Widget>[];
+    final list = controller.suggestions;
+    final rect = controller.fieldRect;
+    if (list != null && rect != null && controller.suggestionsTabId == _activeTab?.id) {
+      final pageBox = _pageKey.currentContext?.findRenderObject() as RenderBox?;
+      final stackBox = _overlayStackKey.currentContext?.findRenderObject() as RenderBox?;
+      if (pageBox != null && stackBox != null && pageBox.attached && stackBox.attached) {
+        final zoom = controller.fieldZoom;
+        final below = stackBox.globalToLocal(
+          pageBox.localToGlobal(Offset(rect.x * zoom, (rect.y + rect.h) * zoom)),
+        );
+        final width = (rect.w * zoom).clamp(300.0, 460.0);
+        final size = stackBox.size;
+        final left = below.dx.clamp(8.0, max(8.0, size.width - width - 8)).toDouble();
+        final height = 48.0 * list.items.length + 40;
+        var top = below.dy + 2;
+        if (top + height > size.height - 8) {
+          top = max(8.0, below.dy - rect.h * zoom - height - 4);
+        }
+        out.add(
+          Positioned(
+            left: left,
+            top: top,
+            child: LoginSuggestionPopup(
+              palette: _palette,
+              list: list,
+              pageOrigin: list.origin,
+              width: width,
+              onPick: (item) => unawaited(controller.pick(item)),
+              onManage: () {
+                final host = PasswordOrigin.label(list.origin);
+                controller.dismissSuggestions();
+                unawaited(_showPasswords(query: host));
+              },
+            ),
+          ),
+        );
+      }
+    }
+    final offer = controller.visibleOffer;
+    if (offer != null) {
+      // The follower must be exactly as big as the bubble (not the whole
+      // stack), or its right edge would land a screen-width to the left.
+      out.add(
+        Positioned(
+          left: 0,
+          top: 0,
+          child: CompositedTransformFollower(
+            link: _addressBarLayerLink,
+            showWhenUnlinked: false,
+            targetAnchor: Alignment.bottomRight,
+            followerAnchor: Alignment.topRight,
+            offset: const Offset(0, 8),
+            child: SavePasswordBubble(
+              key: ValueKey('${offer.origin}|${offer.username}|${offer.existingId}'),
+              palette: _palette,
+              offer: offer,
+              onSave: controller.acceptOffer,
+              onNever: controller.neverForSite,
+              onDismiss: controller.dismissOffer,
+            ),
+          ),
+        ),
+      );
+    }
+    return out;
+  }
+
   final GlobalKey _pageKey = GlobalKey();
 
   void _onPageMessage(_BrowserTab tab, dynamic message) {
+    final passwordController = _pw;
+    final passwordBridge = tab.passwordBridge;
+    if (passwordController != null &&
+        passwordBridge != null &&
+        passwordController.handleMessage(
+          _passwordContext(tab, passwordBridge),
+          message,
+        )) {
+      return;
+    }
     // Page content fully controls this message: PageMessages is the single
     // whitelist (one type, http(s) senders only, strict shapes and sizes).
     final msg = PageMessages.parseContext(message, senderUrl: tab.url);
@@ -3657,6 +4213,7 @@ class _BrowserShellState extends State<BrowserShell>
   Future<void> _closeTab(int index, {bool remember = true}) async {
     if (index < 0 || index >= _tabs.length) return;
     final tab = _tabs.removeAt(index);
+    _pw?.tabClosed(tab.id);
     if (remember && !_isPrivate) _closedTabs.push(tab.toSnapshot());
     if (_tabs.isEmpty) {
       setState(() => _activeTabIndex = 0);
@@ -4386,6 +4943,21 @@ class _BrowserShellState extends State<BrowserShell>
   @override
   Widget build(BuildContext context) {
     final tab = _activeTab;
+    if (_pw != null && _pwSyncedTabId != tab?.id) {
+      final id = tab?.id;
+      _pwSyncedTabId = id;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _pw?.activeTabChanged(id);
+      });
+    }
+    final fullscreen = decideFullscreen(
+      browserFullscreen: _browserFullscreen,
+      pageFullscreen: _pageFullscreen,
+    );
+    if (_windowFullscreen != fullscreen.windowFullscreen ||
+        _tabs.any((t) => t.pageFullscreen && !identical(t, tab))) {
+      _queueFullscreenSync();
+    }
     return Focus(
       focusNode: _shellFocusNode,
       autofocus: true,
@@ -4394,10 +4966,11 @@ class _BrowserShellState extends State<BrowserShell>
         backgroundColor: _palette.chrome,
         body: SafeArea(
           child: Stack(
+            key: _overlayStackKey,
             children: [
               Column(
                 children: [
-                  _buildChromeHeader(tab),
+                  if (!fullscreen.windowFullscreen) _buildChromeHeader(tab),
                   if (_findOpen) _buildFindBar(),
                   Expanded(
                     child: Row(
@@ -4436,6 +5009,20 @@ class _BrowserShellState extends State<BrowserShell>
                   ),
                 ],
               ),
+              if (fullscreen.canRevealChrome && !_chromeRevealed)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: TopEdgeReveal(onReveal: _revealChrome),
+                ),
+              if (fullscreen.canRevealChrome && _chromeRevealed)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: _buildRevealedChrome(tab),
+                ),
               if (_showSuggestions && _fuzzySuggestions.isNotEmpty)
                 Positioned(
                   top: 0,
@@ -4450,6 +5037,7 @@ class _BrowserShellState extends State<BrowserShell>
                   ),
                 ),
               if (_popup != null) _buildExtensionPopup(),
+              ..._buildPasswordOverlays(),
               if (_perfHudOpen)
                 Positioned(
                   right: 14,
@@ -4464,6 +5052,8 @@ class _BrowserShellState extends State<BrowserShell>
                     meta: const {'app': 'Cinder Browser'},
                   ),
                 ),
+              if (_hintText != null)
+                Positioned.fill(child: FullscreenHintNote(text: _hintText!)),
             ],
           ),
         ),
@@ -4679,6 +5269,14 @@ class _BrowserShellState extends State<BrowserShell>
       }
     }
 
+    if (key == LogicalKeyboardKey.f11) {
+      _toggleBrowserFullscreen();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape && _pageFullscreen) {
+      unawaited(_exitPageFullscreen());
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.f12 ||
         (ctrl && shift && key == LogicalKeyboardKey.keyI)) {
       unawaited(_openDevTools());
@@ -4970,13 +5568,151 @@ class _BrowserShellState extends State<BrowserShell>
     );
   }
 
+  // ----- full screen -------------------------------------------------------
+
+  bool get _pageFullscreen => _activeTab?.pageFullscreen ?? false;
+
+  /// F11 and the menu: browser full screen. While a page is full screen (a
+  /// video) it ends that first, like Chrome and Firefox.
+  void _toggleBrowserFullscreen() {
+    if (_pageFullscreen) {
+      unawaited(_exitPageFullscreen());
+      return;
+    }
+    setState(() {
+      _browserFullscreen = !_browserFullscreen;
+      _chromeRevealed = false;
+    });
+  }
+
+  Future<void> _exitPageFullscreen() async {
+    final tab = _activeTab;
+    if (tab == null || !tab.isInitialized) return;
+    try {
+      await tab.controller.executeScript(exitPageFullscreenScript);
+    } catch (_) {
+      // The page is gone or busy; its own event ends the state.
+    }
+  }
+
+  void _onTabFullscreenChanged(_BrowserTab tab, bool on) {
+    if (!mounted) return;
+    if (on && !identical(tab, _activeTab)) {
+      // Only the tab being looked at can take over the screen.
+      unawaited(
+        tab.controller
+            .executeScript(exitPageFullscreenScript)
+            .catchError((Object _) {}),
+      );
+      return;
+    }
+    tab.pageFullscreen = on;
+    setState(() => _chromeRevealed = false);
+  }
+
+  void _queueFullscreenSync() {
+    if (_fullscreenSyncQueued) return;
+    _fullscreenSyncQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _fullscreenSyncQueued = false;
+      if (mounted) _syncFullscreen();
+    });
+  }
+
+  /// Brings the window in line with the full screen state: covers or releases
+  /// the monitor, ends the full screen of a tab that is no longer shown, and
+  /// shows the "press F11 / Esc" note when a kind of full screen starts.
+  void _syncFullscreen() {
+    final active = _activeTab;
+    for (final tab in _tabs) {
+      if (tab.pageFullscreen && !identical(tab, active)) {
+        tab.pageFullscreen = false;
+        unawaited(
+          tab.controller
+              .executeScript(exitPageFullscreenScript)
+              .catchError((Object _) {}),
+        );
+      }
+    }
+    final view = decideFullscreen(
+      browserFullscreen: _browserFullscreen,
+      pageFullscreen: _pageFullscreen,
+    );
+    if (view.windowFullscreen != _windowFullscreen) {
+      _windowFullscreen = view.windowFullscreen;
+      unawaited(WindowChrome.instance.setFullscreen(view.windowFullscreen));
+    }
+    if (!view.canRevealChrome && _chromeRevealed) {
+      _chromeHideTimer?.cancel();
+      _chromeRevealed = false;
+      _pointerOverRevealedChrome = false;
+    }
+    if (view.hint != _shownHint) {
+      _shownHint = view.hint;
+      _hintTimer?.cancel();
+      _hintText = view.hintText;
+      if (_hintText != null) {
+        _hintTimer = Timer(kFullscreenHintDuration, () {
+          if (mounted) setState(() => _hintText = null);
+        });
+      }
+    }
+    setState(() {});
+  }
+
+  void _revealChrome() {
+    _chromeHideTimer?.cancel();
+    if (_chromeRevealed) return;
+    setState(() => _chromeRevealed = true);
+  }
+
+  void _scheduleChromeHide() {
+    _chromeHideTimer?.cancel();
+    _chromeHideTimer = Timer(kChromeHideDelay, () {
+      if (!mounted || !_chromeRevealed) return;
+      final hide = mayHideRevealedChrome(
+        addressFocused: _urlFocusNode.hasFocus,
+        suggestionsOpen: _showSuggestions,
+        routeOnTop: ModalRoute.of(context)?.isCurrent == false,
+        pointerOverChrome: _pointerOverRevealedChrome,
+      );
+      if (hide) {
+        setState(() => _chromeRevealed = false);
+      } else {
+        // Still being used: look again shortly.
+        _scheduleChromeHide();
+      }
+    });
+  }
+
+  /// The tab strip and toolbar slid over the page in browser full screen.
+  Widget _buildRevealedChrome(_BrowserTab? tab) {
+    return MouseRegion(
+      onEnter: (_) {
+        _pointerOverRevealedChrome = true;
+        _chromeHideTimer?.cancel();
+      },
+      onExit: (_) {
+        _pointerOverRevealedChrome = false;
+        _scheduleChromeHide();
+      },
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: _palette.chrome,
+          border: Border(bottom: BorderSide(color: _palette.divider)),
+        ),
+        child: _buildChromeHeader(tab, fullscreen: true),
+      ),
+    );
+  }
+
   /// Tab strip, toolbar, progress line and bookmarks bar. On a gradient theme
   /// one gradient is painted behind all of them (they are transparent then).
-  Widget _buildChromeHeader(_BrowserTab? tab) {
+  Widget _buildChromeHeader(_BrowserTab? tab, {bool fullscreen = false}) {
     final header = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        FocusScope(node: _stripScope, child: _buildTabStrip()),
+        FocusScope(node: _stripScope, child: _buildTabStrip(fullscreen: fullscreen)),
         if (tab != null) FocusScope(node: _toolbarScope, child: _buildToolbar(tab)),
         if (tab?.isLoading == true)
           LinearProgressIndicator(
@@ -4992,30 +5728,48 @@ class _BrowserShellState extends State<BrowserShell>
     return DecoratedBox(decoration: BoxDecoration(gradient: gradient), child: header);
   }
 
-  Widget _buildTabStrip() {
+  /// The strip is also the window's title bar: the empty parts drag the window
+  /// ([CaptionDragRegion]) and the minimize / maximize / close buttons are
+  /// drawn at its right end in the theme, so no system title bar sits above it.
+  Widget _buildTabStrip({bool fullscreen = false}) {
     return Container(
       height: 48,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
       color: _palette.frame,
       child: Row(
         children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 4, right: 10),
-            child: Tooltip(
-              message: _isPrivate
-                  ? 'Private window: nothing is saved or synced'
-                  : 'Cinder',
-              child: _isPrivate
-                  ? Icon(
-                      Icons.visibility_off_rounded,
-                      size: 20,
-                      color: _palette.accent,
-                    )
-                  : const CinderMark(size: 22),
+          if (_isPrivate) ...[
+            // Hovered for its tooltip, so it is not a drag area.
+            const CaptionDragRegion(child: SizedBox(width: 12, height: 48)),
+            Tooltip(
+              message: 'Private window: nothing is saved or synced',
+              child: Icon(
+                Icons.visibility_off_rounded,
+                size: 20,
+                color: _palette.accent,
+              ),
             ),
-          ),
+            const CaptionDragRegion(child: SizedBox(width: 10, height: 48)),
+          ] else
+            const CaptionDragRegion(
+              child: Padding(
+                padding: EdgeInsets.only(left: 12, right: 10),
+                child: CinderMark(size: 22),
+              ),
+            ),
           Expanded(child: _buildTabsArea()),
-          if (_isPrivate) _buildPrivateBadge(),
+          if (_isPrivate) CaptionDragRegion(child: _buildPrivateBadge()),
+          // Full screen has no window buttons: F11 leaves it.
+          if (!fullscreen) ...[
+            const SizedBox(width: 6),
+            SizedBox(
+              height: 48,
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: CaptionButtons(palette: _palette),
+              ),
+            ),
+          ] else
+            const SizedBox(width: 8),
         ],
       ),
     );
@@ -5225,9 +5979,13 @@ class _BrowserShellState extends State<BrowserShell>
         const pinnedWidth = 40.0;
         const newTabWidth = 38.0;
         const gap = 2.0;
+        // Always leave some empty strip to the right of the tabs, so the
+        // window can be dragged however many tabs are open.
+        const dragGap = 32.0;
+        final usable = constraints.maxWidth - dragGap;
         final normalCount = _tabs.length - pinnedCount;
         final room =
-            constraints.maxWidth -
+            usable -
             newTabWidth -
             pinnedCount * (pinnedWidth + gap) -
             normalCount * gap;
@@ -5239,7 +5997,7 @@ class _BrowserShellState extends State<BrowserShell>
         return Row(
           children: [
             SizedBox(
-              width: listWidth.clamp(0.0, constraints.maxWidth - newTabWidth),
+              width: listWidth.clamp(0.0, usable - newTabWidth),
               child: ReorderableListView.builder(
                 scrollDirection: Axis.horizontal,
                 // No default handles: on desktop Flutter paints a "=" grip on
@@ -5263,6 +6021,11 @@ class _BrowserShellState extends State<BrowserShell>
               size: 30,
               iconSize: 20,
               onPressed: () => unawaited(_createTab()),
+            ),
+            const Expanded(
+              child: CaptionDragRegion(
+                child: SizedBox(width: double.infinity, height: 48),
+              ),
             ),
           ],
         );
@@ -5461,9 +6224,11 @@ class _BrowserShellState extends State<BrowserShell>
       const MenuAction('bookmarks', Icons.bookmarks_outlined, 'Bookmarks', shortcut: 'Ctrl+M'),
       const MenuAction('history', Icons.history_rounded, 'History', shortcut: 'Ctrl+H'),
       const MenuAction('downloads', Icons.download_rounded, 'Downloads', shortcut: 'Ctrl+J'),
+      if (_passwords != null) const MenuAction('passwords', Icons.key_rounded, 'Passwords'),
       const MenuSeparator(),
       const MenuAction('find', Icons.search_rounded, 'Find in page…', shortcut: 'Ctrl+F'),
       const MenuAction('print', Icons.print_outlined, 'Print…', shortcut: 'Ctrl+P'),
+      const MenuAction('fullscreen', Icons.fullscreen_rounded, 'Full screen', shortcut: 'F11'),
       const MenuZoom(),
       const MenuSeparator(),
       const MenuAction('appearance', Icons.palette_outlined, 'Themes & wallpapers'),
@@ -5552,10 +6317,14 @@ class _BrowserShellState extends State<BrowserShell>
         await _showHistoryDialog();
       case 'downloads':
         await _showDownloadsDialog();
+      case 'passwords':
+        await _showPasswords();
       case 'find':
         _openFind();
       case 'print':
         await _printPage();
+      case 'fullscreen':
+        _toggleBrowserFullscreen();
       case 'bookmarks-bar':
         await _toggleBookmarksBar();
       case 'extensions':
@@ -5689,6 +6458,15 @@ class _BrowserShellState extends State<BrowserShell>
                         ),
                       ),
                     ),
+                  ),
+                if (_passwordKeyVisible(tab))
+                  ToolbarButton(
+                    palette: _palette,
+                    tooltip: 'Saved passwords for this site',
+                    icon: Icons.key_rounded,
+                    size: 30,
+                    iconSize: 18,
+                    onPressed: () => unawaited(_showSitePasswords(tab)),
                   ),
                 ToolbarButton(
                   palette: _palette,

@@ -40,6 +40,27 @@ String downloadFilenameFromUrl(String url) {
   return candidate;
 }
 
+/// The address to show and store for a download. A `data:` download carries
+/// its whole content in the address (megabytes of base64), which must not be
+/// kept in the list or synced; only its type is shown. Anything else is capped.
+String displayUrlForDownload(String url) {
+  const cap = 2048;
+  if (url.startsWith('data:')) {
+    final comma = url.indexOf(',');
+    final head = comma < 0 ? url : url.substring(0, comma);
+    return '${head.length > 100 ? head.substring(0, 100) : head},…';
+  }
+  return url.length <= cap ? url : '${url.substring(0, cap)}…';
+}
+
+/// Arguments that make Explorer open the folder with [path] selected.
+///
+/// Two separate arguments on purpose: `Process.start` then quotes the path on
+/// its own, which Explorer accepts for paths with spaces. Passing one combined
+/// `/select,<path>` argument gets quoted as a whole and Explorer ignores it,
+/// opening Documents instead (checked against the real Explorer).
+List<String> explorerSelectArgs(String path) => ['/select,', path];
+
 /// Returns [fileName] unchanged, or with a ` (1)`, ` (2)`, … counter inserted
 /// before its extension when [folder] already holds that name.
 ///

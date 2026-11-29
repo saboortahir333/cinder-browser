@@ -99,7 +99,8 @@ Pass 1 is complete: models, services, constants and the download path helpers no
 | Mixed content / certificate errors | Handled natively by WebView2 (active mixed content blocked, native interstitial for bad certificates). Cinder adds no custom bypass. |
 | Tracker and ad blocking | Done, on by default, per-site off switch. Rust `adblock` engine, EasyList + EasyPrivacy fetched weekly (built-in fallback list offline). |
 | Deceptive-site warning | Done as a local host list (abuse.ch URLhaus), not Google Safe Browsing. |
-| Chrome vs content isolation | One whitelisted page-to-chrome message type, http(s) senders only, strict validation (`lib/security/page_messages.dart`). |
+| Chrome vs content isolation | The context-menu message (`lib/security/page_messages.dart`) and the password manager's login-form messages, which only count with the tab's secret token, the page's own origin and trusted input (`lib/passwords/page_bridge.dart`). http(s) senders only, strict validation. |
+| Passwords and autofill | Done. Save / update offers after a successful sign-in, fill from a drop-down under the field, strong-password generator, Chrome/Edge/Firefox CSV import and export, key icon per site, manager dialog. AES-256-GCM vault with the key in DPAPI, end-to-end encrypted sync, 30-second marked clipboard clearing, Windows Hello before show / copy / export, nothing in private windows. See `docs/passwords.md`. |
 | Threat model, supply chain, fuzzing | `docs/threat-model.md`; CI runs `cargo audit`, `cargo deny`, `cargo fuzz` and Dart fuzz-style tests. |
 | Telemetry | None exists. `TelemetryConsent` gates any future reporting: opt-in only, never in private windows. |
 

@@ -49,6 +49,14 @@ dependencies:
   archive: ^4.7.1
   url_launcher: ^6.3.3
 
+# webview_flutter_windows is vendored (third_party/) so that Cinder can use two
+# WebView2 events the published package drops: new-window requests (without
+# them every target=_blank link and window.open download button did nothing)
+# and interrupted downloads. See third_party/webview_flutter_windows/CHANGELOG.md.
+dependency_overrides:
+  webview_flutter_windows:
+    path: third_party/webview_flutter_windows
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

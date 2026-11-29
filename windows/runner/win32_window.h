@@ -3,9 +3,11 @@
 
 #include <windows.h>
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 // A class abstraction for a high DPI-aware Win32 Window. Intended to be
 // inherited from by classes that wish to specialize with custom
@@ -55,6 +57,68 @@ class Win32Window {
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
+  // ---- Themed title bar ---------------------------------------------------
+  //
+  // The window has no system title bar: the Flutter view covers it and draws
+  // the tab strip and the minimize / maximize / close buttons in the browser's
+  // theme. Windows still does the dragging, resizing, double-click maximize,
+  // system menu and Windows 11 snap layouts, because the hit test below
+  // reports the drawn regions as HTCAPTION / HTMAXBUTTON / ... (the Flutter
+  // view answers HTTRANSPARENT there so the question reaches this window).
+
+  enum class CaptionButton : int {
+    kNone = 0,
+    kMinimize = 1,
+    kMaximize = 2,
+    kClose = 3,
+  };
+
+  struct CaptionState {
+    CaptionButton hover = CaptionButton::kNone;
+    // Only reported while the pointer is still over the pressed button.
+    CaptionButton pressed = CaptionButton::kNone;
+    bool maximized = false;
+    bool active = true;
+    bool fullscreen = false;
+
+    bool operator==(const CaptionState& other) const {
+      return hover == other.hover && pressed == other.pressed &&
+             maximized == other.maximized && active == other.active &&
+             fullscreen == other.fullscreen;
+    }
+    bool operator!=(const CaptionState& other) const {
+      return !(*this == other);
+    }
+  };
+
+  // Where the Flutter side drew things, in logical pixels relative to the
+  // client area. The three buttons are right-aligned and top-aligned in a
+  // buttons_width x buttons_height box (minimize, maximize, close).
+  struct CaptionLayout {
+    double buttons_width = 0;
+    double buttons_height = 0;
+    // left, top, right, bottom of every empty strip area that drags the window.
+    std::vector<std::array<double, 4>> drag_rects;
+  };
+
+  void SetCaptionLayout(CaptionLayout layout);
+  CaptionState GetCaptionState() const;
+  void SetCaptionStateListener(std::function<void(const CaptionState&)> listener);
+
+  // What a point on the screen is: HTCLIENT (Flutter's), HTCAPTION, one of the
+  // caption buttons, or a top resize edge.
+  int CaptionHitTest(POINT screen_point);
+
+  // Borderless fullscreen on the window's monitor (F11 and page fullscreen,
+  // e.g. a video). Leaving restores the previous size, position and
+  // maximized state.
+  void SetFullscreen(bool fullscreen);
+
+  // Same actions as the system menu.
+  void MinimizeWindow();
+  void ToggleMaximizeWindow();
+  void CloseWindow();
+
  protected:
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
@@ -89,6 +153,23 @@ class Win32Window {
 
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
+
+  // Reports the caption state to the listener when it changed.
+  void NotifyCaptionState();
+  CaptionButton ButtonFromHit(WPARAM hit) const;
+  void SetHoverButton(CaptionButton button);
+  void SetPressedButton(CaptionButton button);
+
+  CaptionLayout caption_layout_;
+  CaptionButton hover_button_ = CaptionButton::kNone;
+  CaptionButton pressed_button_ = CaptionButton::kNone;
+  bool active_ = true;
+  bool tracking_nc_leave_ = false;
+  bool fullscreen_ = false;
+  WINDOWPLACEMENT saved_placement_ = {};
+  LONG_PTR saved_style_ = 0;
+  CaptionState last_notified_state_;
+  std::function<void(const CaptionState&)> caption_listener_;
 
   bool quit_on_close_ = false;
 

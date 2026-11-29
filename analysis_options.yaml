@@ -1,6 +1,7 @@
 analyzer:
   exclude:
     - rust_builder/cargokit/**
+    - third_party/**
 
 # This file configures the analyzer, which statically analyzes Dart code to
 # check for errors, warnings, and lints.

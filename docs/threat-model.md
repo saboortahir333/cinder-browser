@@ -13,14 +13,17 @@ to an unlocked PC.
 | Browsing data (history, bookmarks, tabs, permissions, settings) | Memory; end-to-end encrypted records in Supabase when signed in | Privacy |
 | Master/vault key | Derived from the user's password; DPAPI-protected on disk | Decrypts all synced data |
 | Session cookies, site storage | WebView2 profile folder (`%LOCALAPPDATA%\Cinder`) | Account takeover on websites |
+| Saved passwords | `%LOCALAPPDATA%\Cinderault\passwords-<profile>.cpv` (AES-256-GCM, key in DPAPI); end-to-end encrypted records in Supabase when signed in | Account takeover on every site the user has an account on. Design: [`passwords.md`](passwords.md) |
 | Installed extensions | `%LOCALAPPDATA%\Cinder\extensions` | Code running on pages |
 | The installer and updates | GitHub releases | Supply chain |
 
 ## Trust boundaries
 
 1. **Web content → browser chrome.** Pages are hostile. They reach the chrome only
-   through `chrome.webview.postMessage` (one validated message type, see
-   `lib/security/page_messages.dart`) and through navigation/download/permission
+   through `chrome.webview.postMessage` (the context-menu message, validated by
+   `lib/security/page_messages.dart`, and the login-form messages of the password
+   manager, which only count with the tab's secret token, see
+   `lib/passwords/page_bridge.dart`) and through navigation/download/permission
    requests that go through `UrlPolicy`, the permission store and the download
    service.
 2. **Browser ↔ cloud.** Supabase is untrusted for confidentiality: records are
@@ -41,12 +44,17 @@ to an unlocked PC.
 | Forged extension package | CRX3 signature + extension-id binding verified before install | Store endpoint is unofficial; best effort |
 | Fake update | Update check only *notifies*; installer comes from GitHub over HTTPS | Installer is currently unsigned (SignPath declined), so SmartScreen warns |
 | Plain-HTTP page impersonation | HTTPS-only mode upgrades http:// and asks before falling back | User can opt into HTTP per site |
+| A page pretends to be the password manager (fake "save" / "fill" messages) | Login messages need the tab's random token (held in the script's closure, never in the DOM), a document id, `isTrusted` input, and a claimed origin equal to the tab's address; the UI is drawn by Flutter above the web view, not in the page | Cinder's script is added before any page script runs, so the page cannot get ahead of it; but an installed extension whose content scripts run on that site (page world), or code with DevTools access, can read what is typed or filled there, as in any browser |
+| A look-alike site gets a saved password | Exact scheme + host + port match; `www.` is the only equivalence; punycode compare; https logins never go to http; nothing fills until the user picks a line, and Cinder re-checks the origin before building the fill script | A user who picks the saved login on a look-alike *they saved themselves* |
 
 ### Tampering
 | Threat | Mitigation | Residual |
 |---|---|---|
 | Network attacker alters pages | HTTPS-only; WebView2 enforces TLS and blocks active mixed content natively | Passive mixed content (images) is upgraded/allowed by the engine |
 | Tampered sync records | AES-GCM authenticated encryption with record-bound associated data | Server can delete/withhold records |
+| Tampered or swapped vault file | AES-256-GCM with associated data `cinder|pwvault|v1|<profile>`; an unauthenticated file is set aside (`.unreadable-<time>`, newest three kept), never read as "empty" and never deleted | A same-user process can delete the file (data loss, not disclosure); the vault re-syncs from the account if signed in |
+| Server serves an *older* version of a password (rollback) | Records are authenticated, so it cannot forge one; last-writer-wins by timestamp with a +1 day clock-skew clamp | A hostile server can still replay an older genuine record |
+| Page forges a fill into another site's form | The fill script re-checks `location.origin` against the saved origin, fills only visible enabled fields, and the controller re-checks before sending it | — |
 | Tampered filter lists | Fetched over HTTPS only, size-capped, parsed by a memory-safe Rust crate, fuzzed | A compromised list publisher can over-block (not run code) |
 | Zip-slip / archive bombs in extensions | Path, symlink, count and size limits | — |
 | Local process edits the profile | OS file permissions; DPAPI for secrets | Same-user malware can read cookies (true of every browser) |
@@ -60,10 +68,15 @@ the UI. No telemetry is sent (`lib/services/telemetry_consent.dart`).
 | Threat | Mitigation | Residual |
 |---|---|---|
 | Cloud operator reads data | Client-side E2E encryption, key never leaves the device unwrapped | Metadata (record counts, timing, sizes) is visible |
+| Saved passwords read from disk | AES-256-GCM vault; the 256-bit file key exists only in Windows DPAPI (account-bound); if DPAPI cannot round-trip a key the vault stays in memory for that run | **Same-user malware can call DPAPI and decrypt it** (as with every browser that relies on DPAPI); a stolen disk or another Windows account cannot |
+| Passwords left on the clipboard | Copy marks the text "do not keep" (no Win+V history, no cloud clipboard, skipped by clipboard managers), clears it after 30 s only if the clipboard sequence number is still ours, and clears on exit | Another program that reads the clipboard in those 30 s |
+| Someone at an unlocked PC reads or exports passwords | Show / copy / export require Windows Hello (UserConsentVerifier: Cinder gets a verdict, never a PIN); a Hello check that cannot run refuses | Autofill is not gated (the person is already in the page); a PC with no Hello/PIN configured has nothing to ask |
+| Secrets in logs, crash text or exceptions | Passwords, user names, keys and tokens are never logged; only error *types* are printed; `toString()` of offers/entries omits the password; `test/passwords/no_secret_logging_test.dart` fails the build otherwise | OS crash dumps of process memory |
+| Exported file leaks passwords | Warning + Hello before writing; the import dialog offers to delete the file | A plain-text CSV is plain text once written |
 | Trackers fingerprint/follow the user | Request blocking with EasyList/EasyPrivacy; private windows are memory-only | No fingerprint-resistance beyond what WebView2 provides |
 | Sites silently use camera, mic, location | Per-origin prompts, secure-origin only, revocable, abuse limiter | — |
 | Private-window data persists | Separate process, temp profile deleted on exit, no cloud writes | Swap/crash dumps are OS-level |
-| **Local DevTools port** | Bound to 127.0.0.1, random ephemeral port per launch, used by the request filter and DevTools panel | **Any local process of the same machine can connect to it** (as with every Chromium `--remote-debugging-port`). Tracked as the main accepted risk of the filtering design; mitigation options: pipe transport (`--remote-debugging-pipe`) if the plugin ever exposes it |
+| **Local DevTools port** | Bound to 127.0.0.1, random ephemeral port per launch, used by the request filter and DevTools panel | **Any local process of the same machine can connect to it** (as with every Chromium `--remote-debugging-port`), and could read what Cinder has filled into a page (and, by pausing the page's script, its message token). Tracked as the main accepted risk of the filtering design; mitigation options: pipe transport (`--remote-debugging-pipe`) if the plugin ever exposes it |
 | Filter-list download reveals "a Cinder user" to list hosts | Fetch is anonymous and weekly | IP address visible to list publishers |
 | Site icons (favicons) leak browsing to an icon service | Icons come from the visited site itself (`lib/services/favicon_service.dart`): the page's declared `<link rel=icon>`, else `/favicon.ico`. No third-party icon service. No cookies, no referrer, 200 KB cap, image magic-number check, no SVG, never over HTTP for an HTTPS page, never a redirect HTTPS→HTTP, never an address on the local network for a public page, kept in memory only | The site (or the CDN it names) sees one extra anonymous GET per host per run |
 | "Clear cookies and site data" over DevTools | Loopback-only endpoint check, http(s) origins only, asks first (`lib/security/site_data.dart`) | Same local-DevTools-port residual as above |
@@ -74,12 +87,12 @@ the UI. No telemetry is sent (`lib/services/telemetry_consent.dart`).
 | Permission-prompt spam | Three blocks silence an origin; gesture-less notification/location prompts auto-deny |
 | Huge/hostile URLs, JSON, messages, lists | Length caps (URL 8 KB, messages 16 KB, lists 30 MB), fuzz tests, Rust matcher never panics on arbitrary input |
 | Broken filter freezes browsing | Filtering failures fail open; first navigation waits at most 5 s for the filter |
-| Window-opening abuse | Popups denied by policy |
+| Window-opening abuse | No native pop-up windows are ever created. A request from a click opens as a tab after the page-supplied address passes `UrlPolicy` (`lib/browser/popup_policy.dart`); one raised by script without a click is blocked with a notice; floods are capped at 3 tabs per 3 s per page. |
 
 ### Elevation of privilege
 | Threat | Mitigation | Residual |
 |---|---|---|
-| Page reaches native/Dart code | Only the whitelisted context message; no host objects exposed | WebView2 sandbox bugs |
+| Page reaches native/Dart code | Only the whitelisted context message and the token-gated login messages (strict field validation, size caps, top frame only); no host objects exposed | WebView2 sandbox bugs |
 | Extension gains more than granted | MV3 permission model, per-site access, no privileged bridge in content scripts, popup bridge allow-list | Content scripts run in the page world (no isolated worlds in the plugin) |
 | `javascript:`/`file:`/custom-scheme navigation | Default-deny scheme allow-list in `UrlPolicy` | — |
 | Malicious dependency | `cargo audit`, `cargo deny`, pinned lockfiles, weekly CI schedule; Dependabot recommended for pub | Transitive Dart packages are reviewed manually |
@@ -96,5 +109,5 @@ the UI. No telemetry is sent (`lib/services/telemetry_consent.dart`).
 
 ## Checks that enforce this
 
-* `flutter test`: policy, parser, store and fuzz-style tests (`test/fuzz_inputs_test.dart`).
+* `flutter test`: policy, parser, store and fuzz-style tests (`test/fuzz_inputs_test.dart`), and for passwords origin matching, vault crypto/persistence/sync, the login-flow state machine, the page bridge, CSV import/export, the generator and the no-secret-logging scan (`test/passwords/`).
 * `cargo test`, `cargo audit`, `cargo deny check` and short `cargo fuzz` runs on every push and weekly (`.github/workflows/ci.yml`).
