@@ -133,6 +133,9 @@ constexpr auto kMethodSetDefaultContextMenusEnabled =
     "setDefaultContextMenusEnabled";
 constexpr auto kMethodSetFpsLimit = "setFpsLimit";
 constexpr auto kMethodMoveFocus = "moveFocus";
+constexpr auto kMethodPauseDownload = "pauseDownload";
+constexpr auto kMethodResumeDownload = "resumeDownload";
+constexpr auto kMethodCancelDownload = "cancelDownload";
 
 constexpr auto kEventType = "type";
 constexpr auto kEventValue = "value";
@@ -604,6 +607,28 @@ void WebviewBridge::HandleMethodCall(
       return result->Success();
     }
     return result->Error(kErrorInvalidArgs);
+  }
+
+  // pauseDownload / resumeDownload / cancelDownload: string (result file path)
+  // Replies true when WebView2 accepted the request, false when that download
+  // is unknown here or can no longer be changed.
+  if (method_name.compare(kMethodPauseDownload) == 0 ||
+      method_name.compare(kMethodResumeDownload) == 0 ||
+      method_name.compare(kMethodCancelDownload) == 0) {
+    const auto resultFilePath =
+        std::get_if<std::string>(method_call.arguments());
+    if (!resultFilePath) {
+      return result->Error(kErrorInvalidArgs);
+    }
+    bool accepted = false;
+    if (method_name.compare(kMethodPauseDownload) == 0) {
+      accepted = webview_->PauseDownload(*resultFilePath);
+    } else if (method_name.compare(kMethodResumeDownload) == 0) {
+      accepted = webview_->ResumeDownload(*resultFilePath);
+    } else {
+      accepted = webview_->CancelDownload(*resultFilePath);
+    }
+    return result->Success(flutter::EncodableValue(accepted));
   }
 
   // clearVirtualHostNameMapping: string

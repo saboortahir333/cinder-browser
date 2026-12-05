@@ -221,7 +221,9 @@ class _PerfHudState extends State<PerfHud> {
                         _note(
                           p,
                           'Loads a few public sites with shields on and off, '
-                          'with the cache disabled, and compares the medians.',
+                          'with the cache disabled. Each page is loaded once '
+                          'first to warm up, so the comparison is not skewed '
+                          'by cold connections.',
                         ),
                         if (busy != null)
                           _note(p, busy, color: p.accent)
@@ -241,6 +243,12 @@ class _PerfHudState extends State<PerfHud> {
                                 ? _bad
                                 : _good,
                           ),
+                          if (bench.coldLoadMedianMs != null)
+                            _row(
+                              p,
+                              'First load, cold (median)',
+                              '${bench.coldLoadMedianMs!.round()} ms',
+                            ),
                         ],
                         const SizedBox(height: 10),
                         Wrap(

@@ -59,6 +59,7 @@ void main() {
       final result = await PerfBenchmark.run(
         urls: const ['https://a.test/', 'https://b.test/'],
         rounds: 2,
+        warmup: false,
         load: (url, {required shieldsOn}) async {
           order.add('${Uri.parse(url).host}:${shieldsOn ? 'on' : 'off'}');
           if (url.contains('b.test') && !shieldsOn) return null; // timeout
@@ -88,6 +89,7 @@ void main() {
       final result = await PerfBenchmark.run(
         urls: const ['https://a.test/'],
         rounds: 5,
+        warmup: false,
         isCancelled: () => calls >= 2,
         load: (url, {required shieldsOn}) async {
           calls++;
@@ -108,6 +110,93 @@ void main() {
       expect(text, contains('a.test'));
       expect(text, isNot(contains('SECRET')));
       expect(text, isNot(contains('/private/path')));
+    });
+
+    // The shape of a real run: the first load of each page is slow (cold DNS,
+    // TLS, connections) whichever mode runs first; later loads are the same
+    // with shields on and off.
+    Future<BenchmarkResult> coldThenWarm({required bool warmup}) {
+      final seen = <String>{};
+      return PerfBenchmark.run(
+        urls: const ['https://a.test/', 'https://b.test/'],
+        rounds: 3,
+        warmup: warmup,
+        load: (url, {required shieldsOn}) async {
+          final first = seen.add(url);
+          if (first) return 1500; // cold, regardless of shields
+          return shieldsOn ? 105 : 100; // 5% real cost
+        },
+      );
+    }
+
+    test('a cold first load does not make shields look expensive', () async {
+      final biased = await coldThenWarm(warmup: false);
+      // Without a warm-up the cold load lands in shields-on and wrecks the
+      // comparison for that page: this is the bug that reported +70%.
+      final onA = biased.cells.firstWhere(
+        (c) => c.url.contains('a.test') && c.shieldsOn,
+      );
+      expect(onA.samplesMs, contains(1500));
+
+      final fair = await coldThenWarm(warmup: true);
+      for (final c in fair.cells) {
+        expect(c.samplesMs, hasLength(3));
+        expect(c.samplesMs, isNot(contains(1500)), reason: c.url);
+      }
+      expect(fair.shieldsCostPercent, closeTo(5, 0.001));
+      expect(fair.summaryFor(shieldsOn: true).max, 105);
+    });
+
+    test('the cold first load is reported on its own', () async {
+      final r = await coldThenWarm(warmup: true);
+      expect(r.coldLoadMs.values, everyElement(1500));
+      expect(r.coldLoadMs, hasLength(2));
+      expect(r.coldLoadMedianMs, 1500);
+      final json = r.toJson();
+      expect(json['coldFirstLoadMs'], {'a.test': 1500, 'b.test': 1500});
+    });
+
+    test('shields cost is judged page by page, not by pooled medians', () {
+      // A slow page and a fast page: pooled medians would be dominated by the
+      // slow page's size; per-page changes are +10% and +50%.
+      final slow = BenchmarkCell('https://slow.test/', true)
+        ..samplesMs.addAll([1100, 1100, 1100]);
+      final slowOff = BenchmarkCell('https://slow.test/', false)
+        ..samplesMs.addAll([1000, 1000, 1000]);
+      final fast = BenchmarkCell('https://fast.test/', true)
+        ..samplesMs.addAll([30, 30, 30]);
+      final fastOff = BenchmarkCell('https://fast.test/', false)
+        ..samplesMs.addAll([20, 20, 20]);
+      final r = BenchmarkResult([
+        slow,
+        slowOff,
+        fast,
+        fastOff,
+      ], cancelled: false);
+      expect(r.shieldsCostPercent, closeTo(30, 0.001)); // median of 10 and 50
+    });
+
+    test('a page measured in only one mode is left out of the cost', () {
+      final onOnly = BenchmarkCell('https://a.test/', true)
+        ..samplesMs.addAll([100]);
+      final offEmpty = BenchmarkCell('https://a.test/', false);
+      final r = BenchmarkResult([onOnly, offEmpty], cancelled: false);
+      expect(r.shieldsCostPercent, isNull);
+    });
+
+    test('cancelling during the warm-up stops cleanly', () async {
+      var calls = 0;
+      final r = await PerfBenchmark.run(
+        urls: const ['https://a.test/', 'https://b.test/'],
+        isCancelled: () => calls >= 1,
+        load: (url, {required shieldsOn}) async {
+          calls++;
+          return 50;
+        },
+      );
+      expect(r.cancelled, isTrue);
+      expect(calls, 1);
+      expect(r.cells.every((c) => c.samplesMs.isEmpty), isTrue);
     });
   });
 }

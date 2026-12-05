@@ -18,6 +18,7 @@ import 'package:saboor_browser/security/site_data.dart';
 import 'package:saboor_browser/diagnostics/perf_benchmark.dart';
 import 'package:saboor_browser/diagnostics/perf_hud.dart';
 import 'package:saboor_browser/diagnostics/perf_probe.dart';
+import 'package:saboor_browser/diagnostics/devtools_attach.dart';
 import 'package:saboor_browser/rendering/compat_mode.dart';
 import 'package:saboor_browser/rendering/compat_page_view.dart';
 import 'package:saboor_browser/rendering/compat_service.dart';
@@ -75,6 +76,13 @@ import 'package:saboor_browser/ui/passwords/password_manager_dialog.dart';
 import 'package:saboor_browser/ui/passwords/save_password_bubble.dart';
 import 'package:saboor_browser/services/search_suggest_service.dart';
 import 'package:saboor_browser/services/favicon_service.dart';
+import 'package:saboor_browser/services/weather_service.dart';
+import 'package:saboor_browser/ui/downloads/downloads_window.dart';
+import 'package:saboor_browser/services/profile_registry.dart';
+import 'package:saboor_browser/ui/profiles/profile_switcher.dart';
+import 'package:saboor_browser/ui/tabs/tab_search_dialog.dart';
+import 'package:saboor_browser/utils/tab_search.dart';
+import 'package:saboor_browser/ui/start/weather_card.dart';
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust_adblock;
 
 Future<void> main(List<String> args) async {
@@ -435,8 +443,18 @@ class _BrowserTab {
   /// file download (which never replaces the blank page).
   bool hasCommittedPage = false;
 
-  /// Transfers this tab's WebView2 is still running.
-  int activeDownloads = 0;
+  /// How the Downloads window pauses, resumes or cancels what this tab's
+  /// WebView2 is downloading. (Whether it still has transfers is asked of
+  /// [DownloadService.liveCountFor], never counted by hand.)
+  ///
+  /// A getter, not a field: waking a sleeping tab gives it a new controller, and
+  /// the control must always talk to the current one.
+  DownloadControl get downloadControl => DownloadControl(
+    owner: controller,
+    pause: controller.pauseDownload,
+    resume: controller.resumeDownload,
+    cancel: controller.cancelDownload,
+  );
 
   /// When a download last started in this tab.
   DateTime? lastDownloadStartedAt;
@@ -462,6 +480,9 @@ class _BrowserTab {
 
   Future<void> dispose() async {
     ExtensionRuntime.instance.detach(controller);
+    // Whatever this tab was still downloading stops with it: say so in the
+    // list instead of leaving a spinner or a Resume button that does nothing.
+    DownloadService.instance.releaseOwner(controller);
     await _cancelSubscriptions();
     await controller.dispose();
   }
@@ -513,6 +534,9 @@ class _BrowserTab {
   /// address and title so it can be woken later.
   Future<void> sleep() async {
     if (sleeping) return;
+    // Releasing the WebView2 would silently kill a transfer it is running (or
+    // has paused): a tab with a live download stays awake until it is over.
+    if (DownloadService.instance.liveCountFor(controller) > 0) return;
     pendingUrl = savedUrl;
     await _cancelSubscriptions();
     final old = controller;
@@ -606,6 +630,18 @@ class _BrowserShellState extends State<BrowserShell>
   final bool _remoteSession = isRemoteSession();
   CompatRenderService? _compatService;
 
+  /// Link to the engine's DevTools port, shared by compatibility rendering and
+  /// the docked DevTools panel (both must find a tab's engine target).
+  CompatRenderService get _engine => _compatService ??= CompatRenderService(
+    port: AppServices.launch.devToolsPort,
+  );
+
+  /// Marks [tab]'s page so the engine target can be found (see
+  /// [markTabScript]); the page's own window.name is restored afterwards.
+  Future<void> _markTab(_BrowserTab tab, String marker) async {
+    await tab.controller.executeScript(markTabScript(marker));
+  }
+
   bool get _compatActive => shouldUseCompat(
     _compatPreference,
     remoteSession: _remoteSession,
@@ -630,10 +666,6 @@ class _BrowserShellState extends State<BrowserShell>
       CompatPreference.off => CompatPreference.auto,
     };
     setState(() => _compatPreference = next);
-    if (!_compatActive) {
-      await _compatService?.dispose();
-      _compatService = null;
-    }
     final label = switch (next) {
       CompatPreference.auto =>
         'Compatibility rendering: automatic (${_compatActive ? 'on for this session' : 'off'})',
@@ -653,6 +685,12 @@ class _BrowserShellState extends State<BrowserShell>
   Timer? _sleepTimer;
   bool _sessionRestoreAttempted = false;
   bool _findOpen = false;
+
+  /// "Search tabs" is on screen, so Ctrl+Shift+A must not open a second one.
+  bool _tabSearchOpen = false;
+
+  /// The profile switcher is on screen (same reason).
+  bool _profileSwitcherOpen = false;
   final TextEditingController _findController = TextEditingController();
   final FocusNode _findFocusNode = FocusNode();
   FindResult _findResult = const FindResult(0, 0);
@@ -1125,6 +1163,9 @@ class _BrowserShellState extends State<BrowserShell>
     _downloadNoticeSubscription = DownloadService.instance.notices.listen(
       _onDownloadNotice,
     );
+    DownloadService.instance.revision.addListener(
+      _releaseFinishedDownloadTabs,
+    );
 
     _urlController.addListener(_onUrlTextChanged);
     _urlFocusNode.addListener(_onUrlFocusChanged);
@@ -1149,6 +1190,7 @@ class _BrowserShellState extends State<BrowserShell>
       AppServices.cloud.wipe();
       HistoryService.instance.reset();
       BookmarkService.instance.reset();
+      WeatherService.instance.reset();
       await PrefsStore.instance.load();
       await _loadCloudPreferences();
       await _reloadAccountData();
@@ -1157,6 +1199,7 @@ class _BrowserShellState extends State<BrowserShell>
       // Signed out: forget everything that belonged to the account.
       AppServices.cloud.wipe();
       PrefsStore.instance.clearMemory();
+      WeatherService.instance.reset();
       HistoryService.instance.reset();
       BookmarkService.instance.reset();
       DownloadService.instance.clearMemory();
@@ -2331,289 +2374,29 @@ class _BrowserShellState extends State<BrowserShell>
   }
 
   Future<void> _showDownloadsDialog() async {
-    await DownloadService.instance.fetchHistoryFromCloud();
+    final downloads = DownloadService.instance;
+    await downloads.fetchHistoryFromCloud();
     if (!mounted) return;
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, refreshDialog) {
-          return Dialog(
-            backgroundColor: _palette.chrome,
-            surfaceTintColor: Colors.transparent,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 860, maxHeight: 650),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.download_rounded,
-                          color: _palette.accent,
-                          size: 26,
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Download Manager',
-                                style: Theme.of(context).textTheme.titleLarge
-                                    ?.copyWith(
-                                      fontWeight: FontWeight.bold,
-                                      color: _palette.ink,
-                                    ),
-                              ),
-                              Text(
-                                'WebView2-managed downloads • Live engine progress',
-                                style: TextStyle(
-                                  color: _palette.muted,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: () async {
-                            Navigator.pop(dialogContext);
-                            await _startNewDownload();
-                          },
-                          icon: const Icon(Icons.add, size: 16),
-                          label: const Text('New Download'),
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton(
-                          tooltip: 'Close',
-                          onPressed: () => Navigator.pop(dialogContext),
-                          icon: const Icon(Icons.close),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(width: 0, height: 16),
-                    Expanded(
-                      child: ValueListenableBuilder<int>(
-                        valueListenable: DownloadService.instance.revision,
-                        builder: (context, _, _) {
-                          final items = DownloadService.instance.items;
-                          return items.isEmpty
-                              ? Center(
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.download_done_rounded,
-                                        size: 54,
-                                        color: _palette.muted.withValues(
-                                          alpha: 0.4,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 12),
-                                      Text(
-                                        'No downloads yet',
-                                        style: TextStyle(
-                                          color: _palette.muted,
-                                          fontSize: 15,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                )
-                              : ListView.separated(
-                                  itemCount: items.length,
-                                  separatorBuilder: (_, __) =>
-                                      Divider(color: _palette.soft, height: 1),
-                                  itemBuilder: (context, index) {
-                                    final item = items[index];
-                                    final isDownloading =
-                                        item.status ==
-                                        DownloadStatus.downloading;
-
-                                    return Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        vertical: 10,
-                                      ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            children: [
-                                              Icon(
-                                                isDownloading
-                                                    ? Icons.downloading_rounded
-                                                    : item.status ==
-                                                          DownloadStatus
-                                                              .completed
-                                                    ? Icons
-                                                          .check_circle_outline_rounded
-                                                    : item.status ==
-                                                          DownloadStatus
-                                                              .cancelled
-                                                    ? Icons.cancel_outlined
-                                                    : Icons
-                                                          .error_outline_rounded,
-                                                color: isDownloading
-                                                    ? _palette.accent
-                                                    : item.status ==
-                                                          DownloadStatus
-                                                              .completed
-                                                    ? Colors.green
-                                                    : Colors.redAccent,
-                                                size: 22,
-                                              ),
-                                              const SizedBox(width: 12),
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: [
-                                                    Text(
-                                                      item.filename,
-                                                      style: TextStyle(
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                        color: _palette.ink,
-                                                        fontSize: 14,
-                                                      ),
-                                                    ),
-                                                    Text(
-                                                      item.url,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: TextStyle(
-                                                        color: _palette.muted,
-                                                        fontSize: 11,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                              if (isDownloading)
-                                                Tooltip(
-                                                  message:
-                                                      'WebView2 owns this transfer; cancellation is not exposed by this integration.',
-                                                  child: Icon(
-                                                    Icons.info_outline,
-                                                    color: _palette.muted,
-                                                    size: 18,
-                                                  ),
-                                                )
-                                              else ...[
-                                                if (item.status ==
-                                                    DownloadStatus.completed)
-                                                  IconButton(
-                                                    tooltip: 'Show in folder',
-                                                    icon: Icon(
-                                                      Icons
-                                                          .folder_open_rounded,
-                                                      color: _palette.muted,
-                                                      size: 18,
-                                                    ),
-                                                    onPressed: () => unawaited(
-                                                      _revealDownload(item),
-                                                    ),
-                                                  ),
-                                                IconButton(
-                                                  tooltip: 'Delete Record',
-                                                  icon: Icon(
-                                                    Icons
-                                                        .delete_outline_rounded,
-                                                    color: _palette.muted,
-                                                    size: 18,
-                                                  ),
-                                                  onPressed: () async {
-                                                    await DownloadService
-                                                        .instance
-                                                        .deleteFromHistory(
-                                                          item.id,
-                                                        );
-                                                    refreshDialog(() {});
-                                                  },
-                                                ),
-                                              ],
-                                            ],
-                                          ),
-                                          if (isDownloading) ...[
-                                            const SizedBox(height: 8),
-                                            LinearProgressIndicator(
-                                              value: item.progress > 0
-                                                  ? item.progress
-                                                  : null,
-                                              backgroundColor: _palette.soft,
-                                              color: _palette.accent,
-                                              minHeight: 4,
-                                            ),
-                                            const SizedBox(height: 6),
-                                            Row(
-                                              mainAxisAlignment:
-                                                  MainAxisAlignment
-                                                      .spaceBetween,
-                                              children: [
-                                                Text(
-                                                  '${(item.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
-                                                  '${item.totalBytes > 0 ? " / ${(item.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB" : ""}',
-                                                  style: TextStyle(
-                                                    color: _palette.muted,
-                                                    fontSize: 11,
-                                                  ),
-                                                ),
-                                                Text(
-                                                  '${(item.speedBytesPerSec / (1024 * 1024)).toStringAsFixed(2)} MB/s',
-                                                  style: TextStyle(
-                                                    color: _palette.accent,
-                                                    fontWeight: FontWeight.bold,
-                                                    fontSize: 11,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ] else if (item.status ==
-                                              DownloadStatus.completed) ...[
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              'Completed • Saved to ${item.localPath}',
-                                              style: const TextStyle(
-                                                color: Colors.green,
-                                                fontSize: 11,
-                                              ),
-                                            ),
-                                          ] else if (item.status ==
-                                                  DownloadStatus.failed ||
-                                              item.status ==
-                                                  DownloadStatus.cancelled) ...[
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              item.status ==
-                                                      DownloadStatus.cancelled
-                                                  ? 'Cancelled'
-                                                  : 'Failed: ${item.errorMessage ?? "Unknown error"}',
-                                              style: const TextStyle(
-                                                color: Colors.redAccent,
-                                                fontSize: 11,
-                                              ),
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    );
-                                  },
-                                );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
+    await showDownloadsWindow(
+      context,
+      palette: _palette,
+      revision: downloads.revision,
+      items: () => downloads.items,
+      onRemove: (item) => downloads.deleteFromHistory(item.id),
+      onPause: (item) => downloads.pause(item.id),
+      onResume: (item) => downloads.resume(item.id),
+      onCancel: (item) => downloads.cancel(item.id),
+      onClearFinished: () async {
+        final finished = downloads.items
+            .where((i) => !DownloadService.isLive(i.status))
+            .toList();
+        for (final item in finished) {
+          await downloads.deleteFromHistory(item.id);
+        }
+      },
+      onNewDownload: () => unawaited(_startNewDownload()),
+      onOpen: _openDownloadFile,
+      onReveal: _revealDownloadMessage,
     );
   }
 
@@ -3394,6 +3177,9 @@ class _BrowserShellState extends State<BrowserShell>
     _midnightTimer?.cancel();
     AppServices.account.removeListener(_onAccountChanged);
     unawaited(_downloadNoticeSubscription?.cancel());
+    DownloadService.instance.revision.removeListener(
+      _releaseFinishedDownloadTabs,
+    );
     unawaited(_pwNoticeSub?.cancel());
     _pw?.removeListener(_onPasswordsChanged);
     _pw?.dispose();
@@ -3460,25 +3246,32 @@ class _BrowserShellState extends State<BrowserShell>
   /// A tab's WebView2 reported a download event: record it, and keep a pop-up
   /// tab that only started a download from lingering as an empty tab.
   void _onTabDownloadEvent(_BrowserTab tab, WebviewDownloadEvent event) {
-    DownloadService.instance.handleWebviewDownloadEvent(event);
-    switch (event.kind) {
-      case WebviewDownloadEventKind.downloadStarted:
-        tab.activeDownloads++;
-        tab.lastDownloadStartedAt = DateTime.now();
-        // A "Download" link that opens a new window leaves that window empty
-        // once the file starts arriving: take it out of the strip like other
-        // browsers close it, but keep it alive until the transfer is over.
-        if (tab.openerTabId != null && !tab.hasCommittedPage) {
-          unawaited(_retireDownloadTab(tab));
-        }
-      case WebviewDownloadEventKind.downloadCompleted ||
-          WebviewDownloadEventKind.downloadInterrupted:
-        if (tab.activeDownloads > 0) tab.activeDownloads--;
-        if (tab.retiredForDownload && tab.activeDownloads == 0) {
-          unawaited(_releaseDownloadTab(tab));
-        }
-      case WebviewDownloadEventKind.downloadProgress:
-        break;
+    final outcome = DownloadService.instance.handleWebviewDownloadEvent(
+      event,
+      control: tab.downloadControl,
+    );
+    if (outcome == DownloadEventOutcome.started) {
+      tab.lastDownloadStartedAt = DateTime.now();
+      // A "Download" link that opens a new window leaves that window empty
+      // once the file starts arriving: take it out of the strip like other
+      // browsers close it, but keep it alive until the transfer is over
+      // (a paused transfer is not over: see _releaseFinishedDownloadTabs).
+      if (tab.openerTabId != null && !tab.hasCommittedPage) {
+        unawaited(_retireDownloadTab(tab));
+      }
+    }
+  }
+
+  /// Lets go of a retired pop-up tab once nothing it started is still going or
+  /// paused. Runs whenever the download list changes, so a finish, a failure,
+  /// or a cancel made from the Downloads window all release it.
+  void _releaseFinishedDownloadTabs() {
+    if (_downloadTabs.isEmpty) return;
+    for (final tab in List<_BrowserTab>.of(_downloadTabs)) {
+      if (tab.retiredForDownload &&
+          DownloadService.instance.liveCountFor(tab.controller) == 0) {
+        unawaited(_releaseDownloadTab(tab));
+      }
     }
   }
 
@@ -3614,25 +3407,47 @@ class _BrowserShellState extends State<BrowserShell>
 
   /// Opens Explorer with a finished download selected.
   Future<void> _revealDownload(DownloadItem item) async {
-    final path = item.localPath;
-    String? problem;
-    if (path.isEmpty || !File(path).existsSync()) {
-      problem = 'That file is no longer there.';
-    } else {
-      try {
-        await Process.start(
-          'explorer.exe',
-          explorerSelectArgs(path),
-          mode: ProcessStartMode.detached,
-        );
-      } catch (_) {
-        problem = 'Could not open the folder.';
-      }
-    }
+    final problem = await _revealDownloadMessage(item);
     if (problem != null && mounted) {
       ScaffoldMessenger.maybeOf(context)
         ?..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(problem)));
+    }
+  }
+
+  /// Like [_revealDownload] but returns the problem instead of showing it, for
+  /// the Downloads window (a snack bar would hide behind it).
+  Future<String?> _revealDownloadMessage(DownloadItem item) async {
+    final path = item.localPath;
+    if (path.isEmpty || !File(path).existsSync()) {
+      return 'That file is no longer there.';
+    }
+    try {
+      await Process.start(
+        'explorer.exe',
+        explorerSelectArgs(path),
+        mode: ProcessStartMode.detached,
+      );
+    } catch (_) {
+      return 'Could not open the folder.';
+    }
+    return null;
+  }
+
+  /// Opens a finished download with its default app, as double-clicking it in
+  /// Explorer would. Only a file that is still there is opened.
+  Future<String?> _openDownloadFile(DownloadItem item) async {
+    final path = item.localPath;
+    if (item.status != DownloadStatus.completed ||
+        path.isEmpty ||
+        !File(path).existsSync()) {
+      return 'That file is no longer there.';
+    }
+    try {
+      final opened = await launchUrl(Uri.file(path));
+      return opened ? null : 'Windows could not open that file.';
+    } catch (_) {
+      return 'Windows could not open that file.';
     }
   }
 
@@ -3730,6 +3545,14 @@ class _BrowserShellState extends State<BrowserShell>
           PerfProbe.instance.loadStarted(tab.id, shieldsOn: _shieldsOnFor(tab.url));
         } else {
           PerfProbe.instance.loadFinished(tab.id, tab.url);
+          // DevTools was opened on the start page (or failed): connect now
+          // that this tab has a page.
+          if (_devToolsOpen &&
+              identical(_activeTab, tab) &&
+              tab.id != _devToolsTabId &&
+              tab.url.isNotEmpty) {
+            unawaited(_attachDevTools(tab));
+          }
         }
         if (!tab.isLoading && identical(_activeTab, tab) && tab.url.isNotEmpty) {
           SemanticsService.sendAnnouncement(
@@ -4208,6 +4031,44 @@ class _BrowserShellState extends State<BrowserShell>
       unawaited(_attachDevTools(tab));
     }
     _scheduleSessionSave();
+  }
+
+  /// The open tabs as "Search tabs" sees them.
+  List<TabSearchEntry> _tabSearchEntries() => [
+    for (var i = 0; i < _tabs.length; i++)
+      TabSearchEntry(
+        id: _tabs[i].id,
+        title: _tabs[i].title,
+        url: _tabs[i].savedUrl,
+        lastActive: _tabs[i].lastActive,
+        pinned: _tabs[i].pinned,
+        sleeping: _tabs[i].sleeping,
+        current: i == _activeTabIndex,
+        groupName: _groups[_tabs[i].groupId]?.name,
+      ),
+  ];
+
+  /// Ctrl+Shift+A: find an open tab by title or address and jump to it.
+  Future<void> _showTabSearch() async {
+    if (_tabSearchOpen || !mounted) return;
+    _tabSearchOpen = true;
+    try {
+      await showTabSearch(
+        context,
+        palette: _palette,
+        entries: _tabSearchEntries,
+        onSelect: (id) {
+          final index = _tabs.indexWhere((t) => t.id == id);
+          if (index >= 0) _selectTab(index);
+        },
+        onCloseTab: (id) async {
+          final index = _tabs.indexWhere((t) => t.id == id);
+          if (index >= 0) await _closeTab(index);
+        },
+      );
+    } finally {
+      _tabSearchOpen = false;
+    }
   }
 
   Future<void> _closeTab(int index, {bool remember = true}) async {
@@ -5091,6 +4952,7 @@ class _BrowserShellState extends State<BrowserShell>
 
   Future<void> _closeDevTools() async {
     final controller = _devToolsController;
+    _devToolsAttachSeq++; // abandon any attach still in flight
     setState(() {
       _devToolsOpen = false;
       _devToolsReady = false;
@@ -5100,62 +4962,56 @@ class _BrowserShellState extends State<BrowserShell>
     await controller?.dispose();
   }
 
-  /// Finds [tab] among the debuggable targets and loads its DevTools
-  /// frontend into the docked panel.
-  Future<void> _attachDevTools(_BrowserTab tab) async {
-    try {
-      final client = HttpClient();
-      String? frontend;
-      try {
-        final request = await client.getUrl(
-          Uri.parse('http://127.0.0.1:$_devToolsPort/json'),
-        );
-        final response = await request.close();
-        final body = await utf8.decodeStream(response);
-        final targets = (jsonDecode(body) as List).cast<Map<String, dynamic>>();
-        final pages = targets.where((t) {
-          final u = (t['url'] ?? '').toString();
-          return t['type'] == 'page' &&
-              !u.contains('devtools') &&
-              !u.contains('inspector.html') &&
-              !u.startsWith('about:') &&
-              !u.startsWith('edge:');
-        }).toList();
-        final match = pages.firstWhere(
-          (t) => t['url'] == tab.url,
-          orElse: () => <String, dynamic>{},
-        );
-        final id = match['id']?.toString();
-        if (id != null) {
-          frontend =
-              '/devtools/inspector.html?ws=127.0.0.1:$_devToolsPort/devtools/page/$id';
-        }
-      } finally {
-        client.close(force: true);
-      }
-      if (frontend == null) {
-        throw StateError('No debuggable page found for this tab.');
-      }
-      final url = frontend.startsWith('http')
-          ? frontend
-          : 'http://127.0.0.1:$_devToolsPort$frontend';
+  int _devToolsAttachSeq = 0;
 
-      final old = _devToolsController;
-      final controller = WebviewController();
-      await controller.initialize();
-      await controller.loadUrl(url);
-      if (!mounted || !_devToolsOpen) {
-        await controller.dispose();
-        return;
+  /// Connects the docked DevTools panel to [tab]. The tab is found in the
+  /// engine by marker (not by URL), and the start page, which has nothing to
+  /// inspect, gets a plain note instead of an error. The panel attaches by
+  /// itself once that tab loads a page.
+  Future<void> _attachDevTools(_BrowserTab tab) async {
+    final seq = ++_devToolsAttachSeq; // a newer attach supersedes this one
+    try {
+      final result = await resolveDevToolsAttach(
+        engine: _engine,
+        port: _devToolsPort,
+        tabId: tab.id,
+        tabUrl: tab.url,
+        mark: (marker) => _markTab(tab, marker),
+      );
+      if (!mounted || !_devToolsOpen || seq != _devToolsAttachSeq) return;
+      switch (result) {
+        case DevToolsNeedsPage(:final message):
+          final old = _devToolsController;
+          setState(() {
+            _devToolsController = null;
+            _devToolsReady = false;
+            _devToolsTabId = null;
+            _devToolsError = message;
+          });
+          await old?.dispose();
+          return;
+        case DevToolsFailed(:final message):
+          setState(() => _devToolsError = 'DevTools unavailable: $message');
+          return;
+        case DevToolsReady(:final frontendUrl):
+          final old = _devToolsController;
+          final controller = WebviewController();
+          await controller.initialize();
+          await controller.loadUrl(frontendUrl);
+          if (!mounted || !_devToolsOpen || seq != _devToolsAttachSeq) {
+            await controller.dispose();
+            return;
+          }
+          setState(() {
+            _devToolsController = controller;
+            _devToolsTabId = tab.id;
+            _devToolsReady = true;
+            _devToolsError = null;
+          });
+          await old?.dispose();
       }
-      setState(() {
-        _devToolsController = controller;
-        _devToolsTabId = tab.id;
-        _devToolsReady = true;
-      });
-      await old?.dispose();
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || seq != _devToolsAttachSeq) return;
       setState(() => _devToolsError = 'DevTools unavailable: $error');
     }
   }
@@ -5289,6 +5145,15 @@ class _BrowserShellState extends State<BrowserShell>
     }
     if (ctrl && shift && key == LogicalKeyboardKey.keyN) {
       unawaited(_openPrivateWindow());
+      return KeyEventResult.handled;
+    }
+    if (ctrl && shift && key == LogicalKeyboardKey.keyA) {
+      unawaited(_showTabSearch());
+      return KeyEventResult.handled;
+    }
+    // Must come before Ctrl+M (bookmarks), which does not look at Shift.
+    if (ctrl && shift && !_isPrivate && key == LogicalKeyboardKey.keyM) {
+      unawaited(_showProfileSwitcher());
       return KeyEventResult.handled;
     }
     if (ctrl && key == LogicalKeyboardKey.keyF) {
@@ -5804,15 +5669,23 @@ class _BrowserShellState extends State<BrowserShell>
 
   // ----- account, private windows, profiles --------------------------------
 
-  Future<void> _launchWindow(List<String> args) async {
+  /// Starts another Cinder process. False if it could not be started.
+  Future<bool> _tryLaunchWindow(List<String> args) async {
     try {
       await Process.start(
         Platform.resolvedExecutable,
         args,
         mode: ProcessStartMode.detached,
       );
+      return true;
     } catch (error) {
       debugPrint('launch window failed: ${error.runtimeType}');
+      return false;
+    }
+  }
+
+  Future<void> _launchWindow(List<String> args) async {
+    if (!await _tryLaunchWindow(args)) {
       _showBlocked('Could not open a new window.');
     }
   }
@@ -5821,66 +5694,73 @@ class _BrowserShellState extends State<BrowserShell>
   /// no account, history, session or cloud writes.
   Future<void> _openPrivateWindow() => _launchWindow(const ['--private']);
 
-  List<TabGroupSnapshot> get _profileList {
-    final records = AppServices.cloud.values('profile');
-    final out = <TabGroupSnapshot>[];
-    for (final r in records) {
-      final id = r['id'];
-      final name = r['name'];
-      if (id is String &&
-          ProfilePaths.profileIdPattern.hasMatch(id) &&
-          id != 'default' &&
-          name is String) {
-        out.add(TabGroupSnapshot(id: id, name: name, colorIndex: 0));
-      }
+  /// Every profile on this PC: the saved ones, the folders on disk (a guest's
+  /// profiles are only there) and Default. See [ProfileRegistry].
+  List<ProfileEntry> _profileEntries() => ProfileRegistry.merge(
+    currentId: AppServices.launch.profileId,
+    records: AppServices.cloud.values('profile'),
+    diskIds: ProfileRegistry.listOnDisk(Platform.environment['LOCALAPPDATA']),
+  );
+
+  /// The name of this window's profile, without touching the disk (it runs
+  /// every time the account button is built).
+  String get _currentProfileName {
+    final id = AppServices.launch.profileId;
+    final saved = AppServices.cloud.get('profile', id)?['name'];
+    if (saved is String && ProfileRegistry.cleanName(saved).isNotEmpty) {
+      return ProfileRegistry.cleanName(saved);
     }
-    return out;
+    return ProfileRegistry.displayNameFromId(id);
   }
 
-  Future<void> _createProfile() async {
-    final controller = TextEditingController();
-    final name = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('New profile'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 24,
-          decoration: const InputDecoration(
-            hintText: 'e.g. Work',
-            helperText: 'Each profile has its own cookies, logins and account.',
-          ),
-          onSubmitted: (v) => Navigator.of(context).pop(v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text),
-            child: const Text('Create'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    final clean = TabSnapshot.sanitizeTitle(name ?? '');
-    if (clean.isEmpty) return;
-    var id = clean
-        .toLowerCase()
-        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
-        .replaceAll(RegExp(r'^-+|-+$'), '');
-    if (id.isEmpty) id = 'profile';
-    if (id.length > 24) id = id.substring(0, 24);
-    if (id == 'default' || AppServices.cloud.contains('profile', id)) {
-      id = '$id-${_newGroupId().substring(0, 5)}';
+  /// Ctrl+Shift+M: list the profiles, open one in a new window, or make one.
+  Future<void> _showProfileSwitcher() async {
+    if (_profileSwitcherOpen || _isPrivate || !mounted) return;
+    _profileSwitcherOpen = true;
+    try {
+      await showProfileSwitcher(
+        context,
+        palette: _palette,
+        profiles: _profileEntries,
+        onOpen: _openProfileWindow,
+        onCreate: _createProfileNamed,
+      );
+    } finally {
+      _profileSwitcherOpen = false;
     }
-    if (!ProfilePaths.profileIdPattern.hasMatch(id)) return;
-    AppServices.cloud.put('profile', id, {'id': id, 'name': clean});
-    await _launchWindow(['--profile=$id']);
-    if (mounted) setState(() {});
+  }
+
+  /// Opens [id]'s window. Returns a message if that did not work, else null.
+  Future<String?> _openProfileWindow(String id) async {
+    if (id != ProfileRegistry.defaultId && !ProfilePaths.profileIdPattern.hasMatch(id)) {
+      return 'That profile cannot be opened.';
+    }
+    final ok = await _tryLaunchWindow(['--profile=$id']);
+    return ok ? null : 'Could not open a new window.';
+  }
+
+  /// Makes a profile called [name] and opens its window. Returns a message if
+  /// that did not work, else null.
+  Future<String?> _createProfileNamed(String name) async {
+    final entries = _profileEntries();
+    final problem = ProfileRegistry.validateName(
+      name,
+      existingNames: [for (final e in entries) e.name],
+    );
+    if (problem != null) return problem;
+    final clean = ProfileRegistry.cleanName(name);
+    final id = ProfileRegistry.idFor(
+      clean,
+      [for (final e in entries) e.id],
+      suffix: () => _newGroupId().substring(0, 5),
+    );
+    if (!AppServices.cloud.put('profile', id, {'id': id, 'name': clean})) {
+      return 'That name cannot be used.';
+    }
+    if (await _tryLaunchWindow(['--profile=$id'])) return null;
+    // No window, so no profile: do not leave a name behind that leads nowhere.
+    AppServices.cloud.remove('profile', id);
+    return 'Could not open a new window.';
   }
 
   Widget _buildAccountButton() {
@@ -5892,11 +5772,13 @@ class _BrowserShellState extends State<BrowserShell>
         final needsAction =
             state == AccountState.locked ||
             state == AccountState.needsVaultSetup;
-        final profiles = _profileList;
+        final accountTip = synced
+            ? 'Account: sync on'
+            : (needsAction ? 'Account: action needed' : 'Account: guest');
         return PopupMenuButton<String>(
-          tooltip: synced
-              ? 'Account: sync on'
-              : (needsAction ? 'Account: action needed' : 'Account: guest'),
+          tooltip: (_isPrivate || AppServices.launch.profileId == ProfileRegistry.defaultId)
+              ? accountTip
+              : '$accountTip · Profile: $_currentProfileName',
           color: _palette.raised,
           position: PopupMenuPosition.under,
           icon: Badge(
@@ -5919,13 +5801,8 @@ class _BrowserShellState extends State<BrowserShell>
               unawaited(showSearchEngineDialog(context, _palette));
             } else if (value == 'private') {
               unawaited(_openPrivateWindow());
-            } else if (value == 'new-profile') {
-              unawaited(_createProfile());
-            } else if (value.startsWith('profile:')) {
-              final id = value.substring('profile:'.length);
-              if (ProfilePaths.profileIdPattern.hasMatch(id)) {
-                unawaited(_launchWindow(['--profile=$id']));
-              }
+            } else if (value == 'profiles') {
+              unawaited(_showProfileSwitcher());
             }
           },
           itemBuilder: (context) => [
@@ -5945,14 +5822,9 @@ class _BrowserShellState extends State<BrowserShell>
             ),
             if (!_isPrivate) ...[
               const PopupMenuDivider(),
-              for (final p in profiles)
-                PopupMenuItem(
-                  value: 'profile:${p.id}',
-                  child: Text('Profile: ${p.name}'),
-                ),
               const PopupMenuItem(
-                value: 'new-profile',
-                child: Text('New profile…'),
+                value: 'profiles',
+                child: Text('Switch profile…  (Ctrl+Shift+M)'),
               ),
             ],
           ],
@@ -6219,6 +6091,7 @@ class _BrowserShellState extends State<BrowserShell>
     };
     final entries = <MenuEntry>[
       const MenuAction('new-tab', Icons.add_box_outlined, 'New tab', shortcut: 'Ctrl+T'),
+      const MenuAction('search-tabs', Icons.manage_search_rounded, 'Search tabs', shortcut: 'Ctrl+Shift+A'),
       const MenuAction('private', Icons.visibility_off_outlined, 'New private window', shortcut: 'Ctrl+Shift+N'),
       const MenuSeparator(),
       const MenuAction('bookmarks', Icons.bookmarks_outlined, 'Bookmarks', shortcut: 'Ctrl+M'),
@@ -6309,6 +6182,8 @@ class _BrowserShellState extends State<BrowserShell>
         await showAccountDialog(context, _palette);
       case 'new-tab':
         await _createTab();
+      case 'search-tabs':
+        await _showTabSearch();
       case 'private':
         await _openPrivateWindow();
       case 'bookmarks':
@@ -6557,9 +6432,7 @@ class _BrowserShellState extends State<BrowserShell>
     // Compatibility rendering: the normal Webview stays mounted underneath
     // (it keeps WebView2 sized to this area) and the engine's own frames are
     // drawn on top, with input sent back over DevTools.
-    final service = _compatService ??= CompatRenderService(
-      port: AppServices.launch.devToolsPort,
-    );
+    final service = _engine;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -6570,15 +6443,8 @@ class _BrowserShellState extends State<BrowserShell>
             service: service,
             tabId: tab.id,
             url: tab.url,
-            // Read tab.controller when called: a woken tab gets a new one.
-            mark: (marker) async {
-              // Keeps the page's own window.name after the bar; it is put
-              // back as soon as the tab has been found.
-              await tab.controller.executeScript(
-                "if(!window.name.startsWith('$marker|'))"
-                "window.name='$marker|'+window.name;",
-              );
-            },
+            // Reads tab.controller when called: a woken tab gets a new one.
+            mark: (marker) => _markTab(tab, marker),
             background: _palette.chrome,
             foreground: _palette.ink,
             // The hidden default renderer needn't spend effort on frames.
@@ -6778,32 +6644,7 @@ class _BrowserShellState extends State<BrowserShell>
         const SizedBox(height: 28),
         _startSearchBox(),
         const SizedBox(height: 40),
-        heading('Top sites'),
-        const SizedBox(height: 16),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Wrap(
-            spacing: 10,
-            runSpacing: 18,
-            children: [
-              for (final shortcut in _homeShortcuts)
-                SiteTile(
-                  label: shortcut.$1,
-                  host: Uri.tryParse(shortcut.$2)?.host ?? shortcut.$1,
-                  onTap: () => unawaited(
-                    _navigate(shortcut.$2, source: NavSource.restore),
-                  ),
-                  onSecondaryTapDown: (details) => unawaited(
-                    _showShortcutContextMenu(
-                      shortcut.$1,
-                      shortcut.$2,
-                      details.globalPosition,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
+        _topSitesAndWeather(heading),
         const SizedBox(height: 40),
         heading('Pick up where you left off'),
         const SizedBox(height: 14),
@@ -6863,6 +6704,62 @@ class _BrowserShellState extends State<BrowserShell>
           ),
         ),
       ],
+    );
+  }
+
+  /// "Top sites" with the weather card at its right; on a narrow window the
+  /// card moves below the tiles.
+  Widget _topSitesAndWeather(Widget Function(String) heading) {
+    final tiles = Wrap(
+      spacing: 10,
+      runSpacing: 18,
+      children: [
+        for (final shortcut in _homeShortcuts)
+          SiteTile(
+            label: shortcut.$1,
+            host: Uri.tryParse(shortcut.$2)?.host ?? shortcut.$1,
+            onTap: () =>
+                unawaited(_navigate(shortcut.$2, source: NavSource.restore)),
+            onSecondaryTapDown: (details) => unawaited(
+              _showShortcutContextMenu(
+                shortcut.$1,
+                shortcut.$2,
+                details.globalPosition,
+              ),
+            ),
+          ),
+      ],
+    );
+    final weather = WeatherCard(palette: _palette);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 640;
+        final sites = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            heading('Top sites'),
+            const SizedBox(height: 16),
+            tiles,
+          ],
+        );
+        if (wide) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: sites),
+              const SizedBox(width: 18),
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: weather,
+              ),
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [sites, const SizedBox(height: 22), weather],
+        );
+      },
     );
   }
 

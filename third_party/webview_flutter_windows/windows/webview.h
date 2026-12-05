@@ -7,6 +7,7 @@
 #include <winrt/base.h>
 
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -233,6 +234,14 @@ class Webview {
 
   void UpdateDownloadProgress(ICoreWebView2DownloadOperation* download);
 
+  // Pause, resume or cancel a download this webview started, found by its
+  // result file path (as reported in the download events). They return false
+  // when the download is unknown here (finished, or started by another
+  // webview) or WebView2 refuses; they never throw.
+  bool PauseDownload(const std::string& resultFilePath);
+  bool ResumeDownload(const std::string& resultFilePath);
+  bool CancelDownload(const std::string& resultFilePath);
+
   void OnUrlChanged(UrlChangedCallback callback) {
     url_changed_callback_ = std::move(callback);
   }
@@ -317,6 +326,13 @@ class Webview {
 
   WebviewHost* host_;
   EventRegistrations event_registrations_{};
+
+  // Downloads that can still be paused, resumed or cancelled, by UTF-8 result
+  // file path. An entry is added when a download starts and removed once it is
+  // completed, failed or cancelled (a paused download stays, it can resume).
+  std::map<std::string, wil::com_ptr<ICoreWebView2DownloadOperation>>
+      downloads_;
+  void ForgetDownload(ICoreWebView2DownloadOperation* download);
 
   UrlChangedCallback url_changed_callback_;
   LoadingStateChangedCallback loading_state_changed_callback_;

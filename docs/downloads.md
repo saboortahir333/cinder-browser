@@ -16,6 +16,24 @@ How a download starts in Cinder, and the bug that used to stop many of them.
    toolbar badge counts running transfers; the list is under **Downloads**
    (Ctrl+J) with a Show in folder button per finished file.
 
+## The Downloads window
+
+`lib/ui/downloads/downloads_window.dart` (Ctrl+J, or **Downloads** in the menu).
+A frosted-glass panel (one live blur of the page behind it, a tinted gradient
+and a hairline edge; high-contrast themes stay solid) with:
+
+* a live summary ("2 downloading · 5.2 MB/s"), progress bars with size, speed
+  and time left, and a per-file kind icon;
+* search (name or address) and **All / Active / Completed / Failed** tabs with
+  counts, and sections for Today, Yesterday, Earlier this week and Older;
+* per file: **Open file**, **Show in folder**, **Copy link** (web addresses
+  only) and **Remove from list**; **Clear finished** keeps running transfers;
+* problems ("That file is no longer there.") appear inside the window, because a
+  snack bar would sit behind it.
+
+Wording, grouping and filtering live in `lib/utils/download_format.dart`; tests
+are `test/download_format_test.dart` and `test/downloads_window_test.dart`.
+
 ## The bug that made downloads "do nothing"
 
 Cinder denied every new-window request (`setPopupWindowPolicy(deny)`) and the
@@ -46,12 +64,51 @@ Fixes, all covered by tests:
   Chrome and Firefox; use the `download` attribute or "Save link as" for a file.
 * New windows open as tabs, not as separate windows, so a page that depends on
   `window.opener` (some pop-up sign-in flows) cannot talk to its opener.
-* Transfers cannot be paused or cancelled from the list (not exposed by the
-  plugin); files go to the folder WebView2 chooses (your Windows Downloads
-  folder).
+* Files go to the folder WebView2 chooses (your Windows Downloads folder).
+* A paused download is not saved anywhere: if Cinder closes while it is paused
+  (or running), it is listed as failed with "Cinder closed before this
+  finished." and has to be started again from the site.
+* Closing a tab stops the downloads it started (they are listed as "Stopped when
+  its tab was closed."). Other browsers keep them going; Cinder does not, so
+  that no hidden page keeps running after its tab is gone.
+* A tab with a running or paused download is never put to sleep by the memory
+  saver (sleeping would end the transfer). **Put tab to sleep** on such a tab
+  does nothing.
+
+## Pause, resume and cancel
+
+Each running download has **Pause** and **Cancel** buttons in the Downloads
+window; a paused one has **Resume** and **Cancel**. The list shows paused
+transfers as "Paused" with a still bar, and the summary reads like
+"1 downloading · 2.0 MB/s · 2 paused". **Clear finished** keeps paused items.
+
+How it works:
+
+* Native side (`third_party/webview_flutter_windows/windows/webview.cc`): the
+  `ICoreWebView2DownloadOperation` of each download is kept, keyed by its result
+  file path, until it completes or is interrupted for good. `pauseDownload`,
+  `resumeDownload` and `cancelDownload` are method-channel calls
+  (`webview_bridge.cc`) that return whether WebView2 accepted the command.
+  WebView2 reports a pause as an interruption with reason `USER_PAUSED` (28);
+  that is kept, not forgotten. Cancelling a paused download produces its own
+  `USER_CANCELED` (26) event, because WebView2 sends none for it.
+* Dart side (`lib/services/download_service.dart`): `pause`, `resume` and
+  `cancel` return null on success or a message to show, never throw, and are
+  idempotent. The list updates at once (optimistic) and a late progress event
+  cannot undo a pause. Events for a finished download are ignored.
+  `DownloadControl` ties a download to the tab that owns it, so a tab that was
+  woken up (its controller is replaced) still controls its downloads.
+* A pop-up tab kept alive for a download is released as soon as that tab has no
+  live downloads left (`DownloadService.liveCountFor`), including after a cancel.
+
+**Not run on a real WebView2 in development:** the C++ was written without a
+Windows compiler on hand, so the first compile happens in CI (`windows-build`
+job, see `docs/ci.md`). If WebView2 refuses a command the buttons simply report
+"could not pause" and the download carries on.
 
 ## Testing
 
+* `flutter test test/download_control_test.dart test/downloads_window_test.dart`
 * `flutter test test/popup_policy_test.dart test/download_errors_test.dart test/download_paths_test.dart`
 * Real app against every pattern (needs a desktop session; writes and then
   removes a few small files in your Downloads folder):

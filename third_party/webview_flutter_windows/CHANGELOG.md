@@ -7,6 +7,13 @@ Local changes for Cinder Browser (not in the published package):
   user initiated are now reported (`WebviewNewWindowEvent`).
 * `WebviewDownloadEventKind.downloadInterrupted` (+ `interruptReason`): a
   blocked or failed download is reported instead of staying silent.
+* `WebviewController.pauseDownload`, `resumeDownload` and `cancelDownload`
+  (by result file path): each returns whether WebView2 accepted the command and
+  never throws. A pause shows up as `downloadInterrupted` with reason 28
+  (`USER_PAUSED`); cancelling a paused download reports reason 26
+  (`USER_CANCELED`). The native side keeps each download's
+  `ICoreWebView2DownloadOperation` until it completes or is interrupted for
+  good. Not yet compiled outside CI.
 
 ## 1.2.0
 

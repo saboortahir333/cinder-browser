@@ -462,6 +462,12 @@ void Webview::RegisterEventHandlers() {
               args->get_ResultFilePath(&resultFilePath);
 
               args->put_ResultFilePath(resultFilePath.get());
+              // Keep the operation so the host can pause, resume or cancel it
+              // later (see PauseDownload and friends).
+              if (resultFilePath.get() != nullptr) {
+                downloads_[util::Utf8FromUtf16(resultFilePath.get())] =
+                    download;
+              }
               UpdateDownloadProgress(download.get());
 
               if (download_event_callback_) {
@@ -1112,6 +1118,16 @@ void Webview::UpdateDownloadProgress(ICoreWebView2DownloadOperation* download) {
                        util::Utf8FromUtf16(resultFilePath.get()), recvd, total,
                        static_cast<int>(reason)});
                 }
+                {
+                  // A paused download is "interrupted" too, but it can resume,
+                  // so only forget the ones that are really over.
+                  COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON why =
+                      COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+                  download->get_InterruptReason(&why);
+                  if (why != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) {
+                    ForgetDownload(download);
+                  }
+                }
                 break;
               case COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED:
                 if (download_event_callback_) {
@@ -1129,10 +1145,89 @@ void Webview::UpdateDownloadProgress(ICoreWebView2DownloadOperation* download) {
                        util::Utf8FromUtf16(resultFilePath.get()), recvd,
                        total});
                 }
+                ForgetDownload(download);
                 break;
             }
             return S_OK;
           })
           .Get(),
       &event_registrations_.download_state_changed_token_);
+}
+
+void Webview::ForgetDownload(ICoreWebView2DownloadOperation* download) {
+  for (auto it = downloads_.begin(); it != downloads_.end(); ++it) {
+    if (it->second.get() == download) {
+      // This usually runs inside the operation's own event: hold a reference
+      // until the entry is gone so the object cannot vanish mid-callback.
+      wil::com_ptr<ICoreWebView2DownloadOperation> keep_alive = it->second;
+      downloads_.erase(it);
+      return;
+    }
+  }
+}
+
+bool Webview::PauseDownload(const std::string& resultFilePath) {
+  const auto it = downloads_.find(resultFilePath);
+  if (it == downloads_.end() || !it->second) {
+    return false;
+  }
+  // WebView2 then reports the download as interrupted with reason USER_PAUSED.
+  return SUCCEEDED(it->second->Pause());
+}
+
+bool Webview::ResumeDownload(const std::string& resultFilePath) {
+  const auto it = downloads_.find(resultFilePath);
+  if (it == downloads_.end() || !it->second) {
+    return false;
+  }
+  BOOL can_resume = FALSE;
+  if (FAILED(it->second->get_CanResume(&can_resume)) || !can_resume) {
+    return false;
+  }
+  return SUCCEEDED(it->second->Resume());
+}
+
+bool Webview::CancelDownload(const std::string& resultFilePath) {
+  const auto it = downloads_.find(resultFilePath);
+  if (it == downloads_.end() || !it->second) {
+    return false;
+  }
+  wil::com_ptr<ICoreWebView2DownloadOperation> download = it->second;
+
+  COREWEBVIEW2_DOWNLOAD_STATE state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+  download->get_State(&state);
+  COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason =
+      COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+  download->get_InterruptReason(&reason);
+  const bool was_paused =
+      state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED &&
+      reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
+
+  if (FAILED(download->Cancel())) {
+    return false;
+  }
+
+  if (was_paused) {
+    // A paused download is already "interrupted", so WebView2 may not raise
+    // another state change for the cancel. Tell the host it is over, and stop
+    // tracking it. (If WebView2 does raise one too, the host ignores the
+    // repeat.)
+    if (download_event_callback_) {
+      wil::unique_cotaskmem_string uri;
+      download->get_Uri(&uri);
+      wil::unique_cotaskmem_string path;
+      download->get_ResultFilePath(&path);
+      INT64 recvd = 0;
+      download->get_BytesReceived(&recvd);
+      INT64 total = 0;
+      download->get_TotalBytesToReceive(&total);
+      download_event_callback_(
+          {WebviewDownloadEventKind::DownloadInterrupted,
+           util::Utf8FromUtf16(uri.get()), util::Utf8FromUtf16(path.get()),
+           recvd, total,
+           static_cast<int>(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED)});
+    }
+    ForgetDownload(download.get());
+  }
+  return true;
 }

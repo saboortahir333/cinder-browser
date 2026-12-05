@@ -10,6 +10,17 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request makes the older run pointless.
+# (Pushes to main and the weekly schedule are never cancelled.)
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The Flutter version the app is developed and tested with. Bump it here,
+  # on purpose, instead of letting "stable" move under the build.
+  FLUTTER_VERSION: 3.44.5
+
 jobs:
   dart:
     runs-on: windows-latest
@@ -50,3 +61,71 @@ jobs:
         run: |
           cargo +nightly fuzz run adblock_request -- -max_total_time=60
           cargo +nightly fuzz run adblock_rules -- -max_total_time=60
+
+  # Builds the real app and the real installer, then installs, starts and
+  # uninstalls it on the runner. The other jobs only analyse and test source
+  # code; this one is what catches "it compiles in tests but the release build
+  # or the installer is broken". The installer is UNSIGNED: signed releases come
+  # from release.yml (SignPath) on a version tag.
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Windows release
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+
+      - name: Check the build output and version numbers
+        shell: pwsh
+        run: .\tools\ci_verify_build.ps1
+
+      - name: Fetch Microsoft redistributables (signature-checked)
+        shell: pwsh
+        run: .\tools\fetch_installer_deps.ps1
+
+      # Hosted Windows runners usually have Inno Setup; install it only if not.
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup is not available.' }
+          "Inno Setup: $iscc"
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
+          if (-not (Test-Path CinderBrowser_Setup.exe)) { throw 'CinderBrowser_Setup.exe was not produced.' }
+          $f = Get-Item CinderBrowser_Setup.exe
+          '{0}: {1:N1} MB' -f $f.Name, ($f.Length / 1MB)
+          'SHA-256: ' + (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+
+      # Install silently, check files / registry / shortcut, start the app,
+      # uninstall, check it is gone. A failed app start only warns for now
+      # (hosted runners have no real GPU), install and uninstall must pass.
+      - name: Install, start and uninstall the installer
+        shell: pwsh
+        run: .\tools\ci_smoke_install.ps1 -LaunchAdvisory
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CinderBrowser_Setup-unsigned-${{ github.sha }}
+          path: CinderBrowser_Setup.exe
+          if-no-files-found: error
+          retention-days: 14

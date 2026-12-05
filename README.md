@@ -12,7 +12,8 @@ A Windows desktop browser built with Flutter and Microsoft Edge WebView2.
 Docs: [security & data model](docs/security-and-data-model.md) ·
 [extensions & accessibility](docs/extensions-and-accessibility.md) ·
 [threat model](docs/threat-model.md) ·
-[code signing](docs/signing-with-signpath.md)
+[code signing](docs/signing-with-signpath.md) ·
+[CI and installer checks](docs/ci.md)
 
 ## Build
 
@@ -20,8 +21,8 @@ Docs: [security & data model](docs/security-and-data-model.md) ·
 flutter pub get
 flutter test
 flutter build windows --release
-.	oolsetch_installer_deps.ps1
-.	oolsuild_release.ps1 -SkipBuild    # produces CinderBrowser_Setup.exe (unsigned)
+.\tools\fetch_installer_deps.ps1
+.\tools\build_release.ps1 -SkipBuild    # produces CinderBrowser_Setup.exe (unsigned)
 ```
 
 ## Install

@@ -3,6 +3,13 @@ import 'dart:async';
 import 'package:saboor_browser/rendering/cdp_connection.dart';
 import 'package:saboor_browser/rendering/page_target_finder.dart';
 
+/// The script that marks a tab's page so it can be found in the engine: it
+/// prefixes `window.name` with `marker|` and keeps the page's own value after
+/// the bar (the finder puts it back). [marker] is always the app's own
+/// `cinder-tab:<id>` string, never page or user input.
+String markTabScript(String marker) =>
+    "if(!window.name.startsWith('$marker|'))window.name='$marker|'+window.name;";
+
 /// One DevTools connection for the window plus a cache of which engine target
 /// belongs to which tab, shared by every [CompatPageView].
 class CompatRenderService {

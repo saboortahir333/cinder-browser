@@ -898,6 +898,39 @@ class WebviewController extends ValueNotifier<WebviewValue> {
     return _channel.invokeMethod('clearVirtualHostNameMapping', hostName);
   }
 
+  /// Pauses the running download whose file is [resultFilePath] (the path
+  /// reported by [onDownloadEvent]). Resolves to whether WebView2 accepted the
+  /// request; it never throws, so an old native build without this method, a
+  /// finished download or a disposed controller all simply give `false`.
+  ///
+  /// WebView2 reports a paused download as a
+  /// [WebviewDownloadEventKind.downloadInterrupted] event with reason 28.
+  Future<bool> pauseDownload(String resultFilePath) =>
+      _downloadCommand('pauseDownload', resultFilePath);
+
+  /// Resumes a download paused with [pauseDownload]. See [pauseDownload].
+  Future<bool> resumeDownload(String resultFilePath) =>
+      _downloadCommand('resumeDownload', resultFilePath);
+
+  /// Cancels the running or paused download whose file is [resultFilePath].
+  /// WebView2 reports it as an interrupted download with reason 26.
+  /// See [pauseDownload].
+  Future<bool> cancelDownload(String resultFilePath) =>
+      _downloadCommand('cancelDownload', resultFilePath);
+
+  Future<bool> _downloadCommand(String method, String resultFilePath) async {
+    if (_isDisposed || resultFilePath.isEmpty) {
+      return false;
+    }
+    try {
+      return await _channel.invokeMethod<bool>(method, resultFilePath) ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
   /// Limits the number of frames per second to the given value, or removes
   /// the limit when [maxFps] is 0 or null.
   Future<void> setFpsLimit([int? maxFps = 0]) async {
