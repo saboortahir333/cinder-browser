@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -259,6 +260,8 @@ void main() {
       SiteConnection connection = SiteConnection.secure,
       bool shields = true,
       int blocked = 0,
+      bool trackersOn = true,
+      ValueListenable<bool>? filterUp,
       ValueChanged<bool>? onShields,
       VoidCallback? onClear,
       VoidCallback? onPrivacy,
@@ -275,6 +278,8 @@ void main() {
                 shieldsOn: shields,
                 onShieldsChanged: onShields ?? (_) {},
                 blockedCount: blocked,
+                trackersEnabled: trackersOn,
+                filterConnected: filterUp ?? ValueNotifier<bool>(true),
                 store: store,
                 onClearData: onClear ?? () {},
                 onPrivacySettings: onPrivacy ?? () {},
@@ -321,6 +326,27 @@ void main() {
       expect(changed, isFalse);
       expect(find.text('Protections are off here'), findsOneWidget);
       expect(find.text('Tracker and ad blocking is off'), findsOneWidget);
+    });
+
+    testWidgets('never claims protection while the request filter is not attached', (tester) async {
+      final up = ValueNotifier<bool>(false);
+      await tester.pumpWidget(host(filterUp: up, blocked: 5));
+      expect(find.text('Protection is not running'), findsOneWidget);
+      expect(find.text('Cinder is on guard'), findsNothing);
+      expect(find.textContaining('You’re protected'), findsNothing);
+      expect(find.text('Tracker and ad blocking is unavailable'), findsOneWidget);
+
+      // It recovers on its own when the filter reconnects.
+      up.value = true;
+      await tester.pump();
+      expect(find.text('Cinder is on guard'), findsOneWidget);
+      expect(find.text('Protection is not running'), findsNothing);
+    });
+
+    testWidgets('global tracker blocking off is reported, not "on guard"', (tester) async {
+      await tester.pumpWidget(host(trackersOn: false));
+      expect(find.text('Tracker blocking is off'), findsOneWidget);
+      expect(find.text('Cinder is on guard'), findsNothing);
     });
 
     testWidgets('clear data and privacy settings call back', (tester) async {

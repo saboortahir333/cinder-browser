@@ -170,6 +170,14 @@ class Webview {
   typedef std::function<void(WebviewNewWindowEvent)> NewWindowRequestedCallback;
   typedef std::function<void(bool success, std::vector<WebviewCookie> cookies)>
       GetCookiesCallback;
+  // |json| is the reply's result on success and a short error text otherwise.
+  typedef std::function<void(bool success, const std::string& json)>
+      CdpCallCallback;
+  // |session_id| is empty for events from the page itself.
+  typedef std::function<void(const std::string& method,
+                             const std::string& params_json,
+                             const std::string& session_id)>
+      CdpEventCallback;
 
   ~Webview();
 
@@ -221,6 +229,17 @@ class Webview {
   bool SetDefaultContextMenusEnabled(bool enabled);
   bool SetUserAgent(const std::string& user_agent);
   bool OpenDevTools();
+  // Runs a DevTools Protocol method in-process (no network port involved).
+  // |session_id| addresses a child target; empty means the page. Only methods
+  // on the allow-list in util/cdp_policy.h run. |callback| is invoked exactly
+  // once, on the platform thread.
+  void CallDevToolsProtocol(const std::string& method,
+                            const std::string& params_json,
+                            const std::string& session_id,
+                            CdpCallCallback callback);
+  // Starts raising |event_name| (allow-listed) through OnCdpEvent. Returns
+  // false if the name is not permitted or WebView2 refuses. Idempotent.
+  bool SubscribeDevToolsProtocolEvent(const std::string& event_name);
   bool SetBackgroundColor(int32_t color);
   bool SetZoomFactor(double factor);
   bool Suspend();
@@ -294,6 +313,10 @@ class Webview {
     devtools_protocol_event_callback_ = std::move(callback);
   }
 
+  void OnCdpEvent(CdpEventCallback callback) {
+    cdp_event_callback_ = std::move(callback);
+  }
+
   void OnContainsFullScreenElementChanged(
       ContainsFullScreenElementChangedCallback callback) {
     contains_fullscreen_element_changed_callback_ = std::move(callback);
@@ -347,6 +370,14 @@ class Webview {
   WebMessageReceivedCallback web_message_received_callback_;
   PermissionRequestedCallback permission_requested_callback_;
   DevtoolsProtocolEventCallback devtools_protocol_event_callback_;
+  CdpEventCallback cdp_event_callback_;
+  // One receiver and registration per subscribed DevTools event name. They
+  // are removed in ~Webview, before the callback they call into goes away.
+  struct CdpSubscription {
+    wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+    EventRegistrationToken token{};
+  };
+  std::map<std::string, CdpSubscription> cdp_subscriptions_;
   ContainsFullScreenElementChangedCallback
       contains_fullscreen_element_changed_callback_;
 

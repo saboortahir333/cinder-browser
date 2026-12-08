@@ -19,6 +19,27 @@ class HistoryChanged {
   const HistoryChanged(this.canGoBack, this.canGoForward);
 }
 
+/// One DevTools Protocol event raised inside this webview, delivered on
+/// [WebviewController.cdpEvents]. [paramsJson] is the JSON text the engine
+/// produced; [sessionId] is set for events from an attached child target.
+class WebviewCdpEvent {
+  /// Creates an event.
+  const WebviewCdpEvent({
+    required this.method,
+    required this.paramsJson,
+    this.sessionId,
+  });
+
+  /// The protocol event name, for example `Fetch.requestPaused`.
+  final String method;
+
+  /// The event parameters as JSON text.
+  final String paramsJson;
+
+  /// The DevTools session the event belongs to, if not the page itself.
+  final String? sessionId;
+}
+
 /// A download lifecycle notification emitted on
 /// [WebviewController.onDownloadEvent].
 class WebviewDownloadEvent {
@@ -343,6 +364,13 @@ class WebviewController extends ValueNotifier<WebviewValue> {
   Stream<String> get securityStateChanged =>
       _securityStateChangedStreamController.stream;
 
+  final StreamController<WebviewCdpEvent> _cdpEventStreamController =
+      StreamController<WebviewCdpEvent>.broadcast();
+
+  /// DevTools Protocol events for the names given to [cdpSubscribe], raised
+  /// in-process by the engine. Nothing listens on the network for these.
+  Stream<WebviewCdpEvent> get cdpEvents => _cdpEventStreamController.stream;
+
   final StreamController<String> _titleStreamController =
       StreamController<String>.broadcast();
 
@@ -491,6 +519,23 @@ class WebviewController extends ValueNotifier<WebviewValue> {
       case 'securityStateChanged':
         _securityStateChangedStreamController.add(map['value']);
         break;
+      case 'cdpEvent':
+        final value = map['value'];
+        if (value is Map) {
+          final method = value['method'];
+          final params = value['params'];
+          final session = value['sessionId'];
+          if (method is String && params is String) {
+            _cdpEventStreamController.add(
+              WebviewCdpEvent(
+                method: method,
+                paramsJson: params,
+                sessionId: session is String ? session : null,
+              ),
+            );
+          }
+        }
+        break;
       case 'titleChanged':
         _titleStreamController.add(map['value']);
         break;
@@ -594,6 +639,7 @@ class WebviewController extends ValueNotifier<WebviewValue> {
       _onLoadErrorStreamController,
       _historyChangedStreamController,
       _securityStateChangedStreamController,
+      _cdpEventStreamController,
       _titleStreamController,
       _cursorStreamController,
       _webMessageStreamController,
@@ -780,6 +826,40 @@ class WebviewController extends ValueNotifier<WebviewValue> {
       return;
     }
     return _channel.invokeMethod('openDevTools');
+  }
+
+  /// Runs the DevTools Protocol [method] inside this webview, in-process, and
+  /// completes with the reply's `result` as JSON text.
+  ///
+  /// [paramsJson] is the parameter object as JSON text. [sessionId] addresses
+  /// a child target attached through `Target.setAutoAttach`; leave it null to
+  /// address the page itself. Throws a [PlatformException] if the engine
+  /// rejects the call or the method is not on the native allow-list, and a
+  /// [StateError] if the controller is disposed or not initialized.
+  Future<String> cdpSend(
+    String method, {
+    String paramsJson = '{}',
+    String? sessionId,
+  }) async {
+    if (_isDisposed) {
+      throw StateError('WebviewController is disposed.');
+    }
+    final reply = await _channel.invokeMethod<String>('cdpSend', {
+      'method': method,
+      'params': paramsJson,
+      'sessionId': sessionId,
+    });
+    return reply ?? '{}';
+  }
+
+  /// Starts delivering the DevTools Protocol events named in [events] (full
+  /// names, such as `Fetch.requestPaused`) on [cdpEvents]. Names the native
+  /// allow-list does not permit are refused with a [PlatformException].
+  Future<void> cdpSubscribe(List<String> events) async {
+    if (_isDisposed) {
+      throw StateError('WebviewController is disposed.');
+    }
+    await _channel.invokeMethod<void>('cdpSubscribe', events);
   }
 
   /// Sets the background color to the provided [color].

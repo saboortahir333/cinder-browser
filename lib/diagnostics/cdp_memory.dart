@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
+
+import 'package:saboor_browser/rendering/cdp_connection.dart';
 
 /// JS heap and DOM size of one open page.
 class TabMemory {
@@ -31,125 +31,75 @@ class TabMemory {
   };
 }
 
-/// Per-tab memory straight from the engine, using a short-lived second client
-/// on the loopback DevTools port the app already opened. Read-only: it only
-/// calls `Performance.getMetrics`.
+/// One open tab to sample: its id, its address (reduced to a host at once) and
+/// its own DevTools connection, which the sampler borrows and never closes.
+class MemoryTarget {
+  const MemoryTarget({
+    required this.id,
+    required this.url,
+    required this.transport,
+  });
+
+  final String id;
+  final String url;
+  final CdpTransport transport;
+}
+
+/// Per-tab memory straight from the engine, over each tab's in-process
+/// DevTools connection. Read-only: it only calls `Performance.getMetrics`
+/// (switching the metric on for the read and off again after).
 class CdpMemory {
   CdpMemory._();
 
+  /// Samples every target at once. A tab that is closed, fails or does not
+  /// answer within [timeout] is left out; it never hides the others.
   static Future<List<TabMemory>> sample(
-    int port, {
+    List<MemoryTarget> targets, {
     Duration timeout = const Duration(seconds: 4),
   }) async {
-    if (port <= 0) return const [];
-    WebSocket? ws;
-    try {
-      final http = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-      final req = await http.getUrl(
-        Uri.parse('http://127.0.0.1:$port/json/version'),
-      );
-      final res = await req.close();
-      final body = await res.transform(utf8.decoder).join();
-      http.close();
-      final wsUrl = (jsonDecode(body) as Map)['webSocketDebuggerUrl'];
-      if (wsUrl is! String) return const [];
-      final uri = Uri.parse(wsUrl);
-      if (uri.host != '127.0.0.1' && uri.host != 'localhost') return const [];
+    final reads = await Future.wait([
+      for (final t in targets) _read(t, timeout),
+    ]);
+    return [
+      for (final r in reads)
+        if (r != null) r,
+    ];
+  }
 
-      ws = await WebSocket.connect(wsUrl).timeout(timeout);
-      final client = _Client(ws);
-      return await _collect(client).timeout(timeout, onTimeout: () => const []);
+  static Future<TabMemory?> _read(MemoryTarget t, Duration timeout) async {
+    if (!t.transport.isOpen || t.url.startsWith('devtools://')) return null;
+    try {
+      return await _metrics(t).timeout(timeout);
     } catch (_) {
-      return const [];
-    } finally {
-      await ws?.close();
+      return null;
     }
   }
 
-  static Future<List<TabMemory>> _collect(_Client c) async {
-    final targets = await c.send('Target.getTargets');
-    final infos = (targets['targetInfos'] as List?) ?? const [];
-    final out = <TabMemory>[];
-    for (final t in infos) {
-      if (t is! Map || t['type'] != 'page') continue;
-      final url = '${t['url'] ?? ''}';
-      if (url.startsWith('devtools://')) continue;
-      final targetId = '${t['targetId']}';
-      final attach = await c.send('Target.attachToTarget', {
-        'targetId': targetId,
-        'flatten': true,
-      });
-      final session = attach['sessionId'];
-      if (session is! String) continue;
-      try {
-        await c.send('Performance.enable', null, session);
-        final res = await c.send('Performance.getMetrics', null, session);
-        final metrics = <String, num>{};
-        for (final m in (res['metrics'] as List?) ?? const []) {
-          if (m is Map && m['name'] is String && m['value'] is num) {
-            metrics[m['name'] as String] = m['value'] as num;
-          }
+  static Future<TabMemory> _metrics(MemoryTarget t) async {
+    final cdp = t.transport;
+    try {
+      await cdp.send('Performance.enable');
+      final res = await cdp.send('Performance.getMetrics');
+      final metrics = <String, num>{};
+      for (final m in (res['metrics'] as List?) ?? const []) {
+        if (m is Map && m['name'] is String && m['value'] is num) {
+          metrics[m['name'] as String] = m['value'] as num;
         }
-        out.add(
-          TabMemory(
-            targetId: targetId,
-            host: Uri.tryParse(url)?.host ?? '',
-            jsHeapUsedBytes: (metrics['JSHeapUsedSize'] ?? 0).toInt(),
-            jsHeapTotalBytes: (metrics['JSHeapTotalSize'] ?? 0).toInt(),
-            domNodes: (metrics['Nodes'] ?? 0).toInt(),
-            documents: (metrics['Documents'] ?? 0).toInt(),
-          ),
-        );
-        await c.send('Performance.disable', null, session);
-      } finally {
-        await c.send('Target.detachFromTarget', {'sessionId': session});
+      }
+      return TabMemory(
+        targetId: t.id,
+        host: Uri.tryParse(t.url)?.host ?? '',
+        jsHeapUsedBytes: (metrics['JSHeapUsedSize'] ?? 0).toInt(),
+        jsHeapTotalBytes: (metrics['JSHeapTotalSize'] ?? 0).toInt(),
+        domNodes: (metrics['Nodes'] ?? 0).toInt(),
+        documents: (metrics['Documents'] ?? 0).toInt(),
+      );
+    } finally {
+      try {
+        await cdp.send('Performance.disable');
+      } catch (_) {
+        // Best effort: the page may already be gone.
       }
     }
-    return out;
-  }
-}
-
-class _Client {
-  _Client(this._ws) {
-    _ws.listen((data) {
-      if (data is! String) return;
-      try {
-        final m = jsonDecode(data);
-        if (m is Map && m['id'] is int) {
-          final c = _pending.remove(m['id'] as int);
-          final r = m['result'];
-          c?.complete(r is Map<String, dynamic> ? r : const {});
-        }
-      } catch (_) {}
-    });
-  }
-
-  final WebSocket _ws;
-  int _id = 0;
-  final Map<int, Completer<Map<String, dynamic>>> _pending = {};
-
-  Future<Map<String, dynamic>> send(
-    String method, [
-    Map<String, dynamic>? params,
-    String? sessionId,
-  ]) {
-    final id = ++_id;
-    final c = Completer<Map<String, dynamic>>();
-    _pending[id] = c;
-    _ws.add(
-      jsonEncode({
-        'id': id,
-        'method': method,
-        if (params != null) 'params': params,
-        if (sessionId != null) 'sessionId': sessionId,
-      }),
-    );
-    return c.future.timeout(
-      const Duration(seconds: 3),
-      onTimeout: () {
-        _pending.remove(id);
-        return const <String, dynamic>{};
-      },
-    );
   }
 }

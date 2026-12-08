@@ -10,24 +10,36 @@ class Call {
   final String? session;
 }
 
-/// An in-memory stand-in for the browser engine's DevTools connection.
+/// An in-memory stand-in for one webview's in-process DevTools connection.
 ///
-/// It reports one real page target ("T1", url `https://x.test/`) plus Cinder's
-/// own DevTools frontend (which must be ignored), and answers a `window.name`
-/// probe with the marker for tab id `tab1`.
+/// Like the real bridge it is a connection to a single page: calls carry no
+/// session id unless they address a child (a frame in another process). It
+/// answers `Target.getTargetInfo` with the page's own target ("T1", url
+/// `https://x.test/`), and a few layout calls with fixed values; anything else
+/// answers `{}` unless a test scripts it.
 class FakeCdp implements CdpTransport {
   final calls = <Call>[];
   final _events = StreamController<CdpEvent>.broadcast();
+
+  /// False makes `Target.getTargetInfo` answer nothing (no page to inspect).
   bool hasTarget = true;
   bool open = true;
-  int _sessions = 0;
+
+  /// Scripted replies by method, checked before the built-in answers.
+  final replies = <String, Map<String, dynamic>>{};
+
+  /// Methods that fail with a protocol error.
+  final failures = <String>{};
+
+  /// Methods that never answer (a hung page).
+  final hangs = <String>{};
 
   Iterable<Call> of(String method) => calls.where((c) => c.method == method);
 
-  String get screencastSession => of('Page.startScreencast').last.session!;
-
-  void emit(String method, Map<String, dynamic> params, {String? session}) =>
-      _events.add(CdpEvent(method, params, session));
+  void emit(String method, Map<String, dynamic> params, {String? session}) {
+    if (_events.isClosed) return; // a closed connection delivers nothing
+    _events.add(CdpEvent(method, params, session));
+  }
 
   @override
   Future<Map<String, dynamic>> send(
@@ -36,28 +48,21 @@ class FakeCdp implements CdpTransport {
     String? sessionId,
   ]) async {
     calls.add(Call(method, params, sessionId));
+    if (hangs.contains(method)) return Completer<Map<String, dynamic>>().future;
+    if (failures.contains(method)) throw CdpException(method, 'refused');
+    final scripted = replies[method];
+    if (scripted != null) return scripted;
     switch (method) {
-      case 'Target.getTargets':
-        return {
-          'targetInfos': hasTarget
-              ? [
-                  {'targetId': 'T1', 'type': 'page', 'url': 'https://x.test/'},
-                  {
-                    'targetId': 'DT',
-                    'type': 'page',
-                    'url': 'devtools://devtools/x',
-                  },
-                ]
-              : <Object>[],
-        };
       case 'Target.getTargetInfo':
-        return hasTarget ? {'targetInfo': {}} : {};
-      case 'Target.attachToTarget':
-        return {'sessionId': 'S${++_sessions}'};
-      case 'Runtime.evaluate':
-        return {
-          'result': {'value': 'cinder-tab:tab1'},
-        };
+        return hasTarget
+            ? {
+                'targetInfo': {
+                  'targetId': 'T1',
+                  'type': 'page',
+                  'url': 'https://x.test/',
+                },
+              }
+            : {};
       case 'Page.getLayoutMetrics':
         return {
           'cssVisualViewport': {'clientWidth': 500.0, 'clientHeight': 250.0},
@@ -72,5 +77,9 @@ class FakeCdp implements CdpTransport {
   @override
   bool get isOpen => open;
   @override
-  Future<void> close() async => open = false;
+  Future<void> close() async {
+    open = false;
+    // Like the real transports: the event stream ends when the connection does.
+    if (!_events.isClosed) await _events.close();
+  }
 }

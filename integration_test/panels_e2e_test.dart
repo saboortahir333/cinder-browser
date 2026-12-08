@@ -14,7 +14,11 @@ import 'package:saboor_browser/ui/chrome/tab_chip.dart';
 /// WebView2: a real site's icon in its tab, the Firefox-style site panel, a
 /// real "clear site data" through DevTools, and the menu panel.
 ///
-/// Run: flutter drive --profile -d windows --driver=test_driver/integration_test.dart --target=integration_test/panels_e2e_test.dart
+/// The app itself uses no network port. This test plants and checks a cookie
+/// from outside, so it needs the engine's debugging port, which exists only
+/// with the opt-in: run with CINDER_DEVTOOLS=1.
+///
+/// Run: $env:CINDER_DEVTOOLS='1'; flutter drive --profile -d windows --driver=test_driver/integration_test.dart --target=integration_test/panels_e2e_test.dart
 
 /// Minimal DevTools client for the check: runs [steps] against the first page.
 Future<T> _withPage<T>(int port, Future<T> Function(Future<Map<String, dynamic>> Function(String, [Map<String, dynamic>?]) send) steps) async {
@@ -105,7 +109,11 @@ void main() {
 
     // Real clear-site-data over DevTools. First plant a cookie the page can see.
     final devPort = AppServices.launch.devToolsPort;
-    expect(devPort, greaterThan(0));
+    expect(
+      devPort,
+      greaterThan(0),
+      reason: 'the debugging port is opt-in: run with CINDER_DEVTOOLS=1',
+    );
     Future<List<String>> cookieNames() => _withPage(devPort, (send) async {
           final r = await send('Network.getCookies', {'urls': ['https://www.wikipedia.org/']});
           return [for (final c in (r['cookies'] as List? ?? const [])) '${(c as Map)['name']}'];

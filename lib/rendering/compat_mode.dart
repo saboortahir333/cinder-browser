@@ -23,8 +23,9 @@ enum CompatPreference {
 
 /// Whether to draw pages with the compatibility renderer.
 ///
-/// [canAttach] is false when the window has no DevTools port (the renderer
-/// reaches the engine through it), in which case it can never be used.
+/// [canAttach] is false when there is no way to reach the tab's engine (the
+/// renderer talks to each webview over its in-process DevTools connection), in
+/// which case it can never be used.
 bool shouldUseCompat(
   CompatPreference preference, {
   required bool remoteSession,

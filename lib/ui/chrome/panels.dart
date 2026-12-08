@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/security/protection_state.dart';
 import 'package:saboor_browser/security/site_permissions.dart';
 import 'package:saboor_browser/ui/brand/ash_mascot.dart';
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
@@ -583,6 +585,8 @@ class SiteInfoPanel extends StatefulWidget {
     required this.shieldsOn,
     required this.onShieldsChanged,
     required this.blockedCount,
+    required this.trackersEnabled,
+    required this.filterConnected,
     required this.store,
     required this.onClearData,
     required this.onPrivacySettings,
@@ -596,6 +600,13 @@ class SiteInfoPanel extends StatefulWidget {
   final bool shieldsOn;
   final ValueChanged<bool> onShieldsChanged;
   final int blockedCount;
+
+  /// Tracker blocking is switched on for all sites (Privacy and security).
+  final bool trackersEnabled;
+
+  /// Whether the request filter that does the blocking is attached to the
+  /// engine right now. The panel never claims protection without it.
+  final ValueListenable<bool> filterConnected;
   final SitePermissionStore store;
   final VoidCallback onClearData;
   final VoidCallback onPrivacySettings;
@@ -679,49 +690,99 @@ class _SiteInfoPanelState extends State<SiteInfoPanel> {
             child: Text(widget.connectionDetail, style: TextStyle(color: p.muted, fontSize: 12, height: 1.4)),
           ),
         if (widget.connection != SiteConnection.internal) ...[
-          MascotCard(
-            palette: p,
-            margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-            title: _shields ? 'Cinder is on guard' : 'Protections are off here',
-            body: !_shields
-                ? 'Tracker blocking and the deceptive-site check are paused for this site.'
-                : widget.blockedCount > 0
-                ? 'You’re protected. ${widget.blockedCount} tracker${widget.blockedCount == 1 ? '' : 's'} blocked on this page.'
-                : 'You’re protected. If we spot something, we’ll let you know.',
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 12, 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _shields ? 'Tracker and ad blocking is on' : 'Tracker and ad blocking is off',
-                        style: TextStyle(color: p.ink, fontSize: 13, fontWeight: FontWeight.w600),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'If something looks broken on this site, try turning off protections.',
-                        style: TextStyle(color: p.muted, fontSize: 12, height: 1.35),
-                      ),
-                    ],
-                  ),
+          ValueListenableBuilder<bool>(
+            valueListenable: widget.filterConnected,
+            builder: (context, connected, _) {
+              final state = protectionState(
+                trackersEnabled: widget.trackersEnabled,
+                siteEnabled: _shields,
+                filterConnected: connected,
+              );
+              final n = widget.blockedCount;
+              final (cardTitle, cardBody) = switch (state) {
+                ProtectionState.active => (
+                  'Cinder is on guard',
+                  n > 0
+                      ? 'You’re protected. $n tracker${n == 1 ? '' : 's'} blocked on this site since Cinder started.'
+                      : 'You’re protected. If we spot something, we’ll let you know.',
                 ),
-                Semantics(
-                  label: 'Tracker and ad blocking for this site',
-                  child: Switch(
-                    value: _shields,
-                    onChanged: (v) {
-                      setState(() => _shields = v);
-                      widget.onShieldsChanged(v);
-                    },
-                  ),
+                ProtectionState.siteOff => (
+                  'Protections are off here',
+                  'Tracker blocking and the deceptive-site check are paused for this site.',
                 ),
-              ],
-            ),
+                ProtectionState.globalOff => (
+                  'Tracker blocking is off',
+                  'It is turned off for all sites in Privacy and security, so this page is not being filtered.',
+                ),
+                ProtectionState.unavailable => (
+                  'Protection is not running',
+                  'Cinder could not attach its request filter, so this page is loading without tracker blocking. It keeps trying.',
+                ),
+              };
+              final (rowTitle, rowBody) = switch (state) {
+                ProtectionState.active => (
+                  'Tracker and ad blocking is on',
+                  'If something looks broken on this site, try turning off protections.',
+                ),
+                ProtectionState.siteOff => (
+                  'Tracker and ad blocking is off',
+                  'Turn the switch on to protect this site again.',
+                ),
+                ProtectionState.globalOff => (
+                  'Tracker and ad blocking is off',
+                  'Turn it on for every site in Privacy settings.',
+                ),
+                ProtectionState.unavailable => (
+                  'Tracker and ad blocking is unavailable',
+                  'The switch is on for this site, but nothing is being blocked right now.',
+                ),
+              };
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  MascotCard(
+                    palette: p,
+                    margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+                    title: cardTitle,
+                    body: cardBody,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 12, 6),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                rowTitle,
+                                style: TextStyle(color: p.ink, fontSize: 13, fontWeight: FontWeight.w600),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                rowBody,
+                                style: TextStyle(color: p.muted, fontSize: 12, height: 1.35),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Semantics(
+                          label: 'Tracker and ad blocking for this site',
+                          child: Switch(
+                            value: _shields,
+                            onChanged: (v) {
+                              setState(() => _shields = v);
+                              widget.onShieldsChanged(v);
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
           PanelDivider(p),
           ListenableBuilder(

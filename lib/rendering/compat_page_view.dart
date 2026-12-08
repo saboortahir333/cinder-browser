@@ -4,8 +4,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:saboor_browser/rendering/cdp_connection.dart';
 import 'package:saboor_browser/rendering/compat_input.dart';
-import 'package:saboor_browser/rendering/compat_service.dart';
 import 'package:saboor_browser/rendering/screencast_session.dart';
 
 /// Shows one tab by streaming the browser engine's own frames and sending
@@ -13,26 +13,22 @@ import 'package:saboor_browser/rendering/screencast_session.dart';
 /// the normal `Webview` (which stays mounted underneath so the engine keeps
 /// the right size) on machines where the normal frame capture is blank.
 ///
-/// Only the visible tab streams: switching tabs replaces this widget, which
-/// stops the previous tab's stream.
+/// It talks to this tab's webview over the tab's own in-process connection, so
+/// there is no engine target to look for. Only the visible tab streams:
+/// switching tabs replaces this widget, which stops the previous tab's stream.
 class CompatPageView extends StatefulWidget {
   const CompatPageView({
     super.key,
-    required this.service,
-    required this.tabId,
-    required this.url,
-    required this.mark,
+    required this.transport,
     required this.background,
     required this.foreground,
     this.onEngaged,
   });
 
-  final CompatRenderService service;
-  final String tabId;
-  final String url;
-
-  /// Runs `window.name = marker` inside this tab's page.
-  final Future<void> Function(String marker) mark;
+  /// The tab's open connection, asked for again whenever the stream restarts
+  /// (a woken tab has a new webview and so a new connection). Null when the
+  /// tab has none.
+  final Future<CdpTransport?> Function() transport;
   final Color background;
   final Color foreground;
 
@@ -96,20 +92,12 @@ class _CompatPageViewState extends State<CompatPageView> {
     if (_failure != null && mounted) setState(() => _failure = null);
     ScreencastSession? session;
     try {
-      final t = await widget.service.transport();
+      final t = await widget.transport();
       if (t == null) {
         throw StateError('Could not reach the browser engine.');
       }
-      final target = await widget.service.targetFor(
-        tabId: widget.tabId,
-        url: widget.url,
-        mark: widget.mark,
-      );
-      if (target == null) {
-        throw StateError('Could not find this tab in the browser engine.');
-      }
       if (_disposed) return;
-      session = ScreencastSession(t, target);
+      session = ScreencastSession(t);
       await session.start(
         maxWidth: _px(_size.width),
         maxHeight: _px(_size.height),
@@ -120,9 +108,7 @@ class _CompatPageViewState extends State<CompatPageView> {
       }
       final error = session.error;
       if (error != null) {
-        widget.service.forget(widget.tabId);
-        session.dispose();
-        throw StateError(error);
+        throw StateError(error); // the catch below disposes the session once
       }
       session.addListener(_onSession);
       setState(() => _session = session);
@@ -152,9 +138,8 @@ class _CompatPageViewState extends State<CompatPageView> {
 
   void _handleLost(ScreencastSession lost) {
     if (_disposed || !identical(_session, lost)) return;
-    // The engine target went away (renderer crash, tab re-created): drop the
-    // cached id and attach again a moment later.
-    widget.service.forget(widget.tabId);
+    // The connection went away (renderer crash, tab re-created): ask the tab
+    // for its current one and start again a moment later.
     _endSession();
     if (_restarts >= _maxRestarts) {
       if (mounted) {

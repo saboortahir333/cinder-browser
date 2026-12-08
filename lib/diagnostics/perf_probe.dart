@@ -110,8 +110,9 @@ class PerfProbe extends ChangeNotifier {
   static const double _frozenMs = 700;
   static const Duration _maxInputWait = Duration(milliseconds: 500);
 
-  /// Loopback DevTools port of this window (0 = unknown). Set by the shell.
-  int devtoolsPort = 0;
+  /// Where the per-tab memory read gets its tabs: the shell lists its open
+  /// tabs with each one's own DevTools connection. Null = nothing to sample.
+  Future<List<MemoryTarget>> Function()? memoryTargets;
 
   bool _active = false;
   bool get active => _active;
@@ -174,6 +175,9 @@ class PerfProbe extends ChangeNotifier {
     _memoryTimer?.cancel();
     _tick = null;
     _memoryTimer = null;
+    // This is a process-wide singleton: do not keep the shell (and its tabs)
+    // alive through the callback once monitoring stops.
+    memoryTargets = null;
     _pending.clear();
     notifyListeners();
   }
@@ -322,7 +326,13 @@ class PerfProbe extends ChangeNotifier {
     _memoryBusy = true;
     try {
       _tree = WinMemory.snapshot();
-      _tabs = await CdpMemory.sample(devtoolsPort);
+      List<MemoryTarget> targets;
+      try {
+        targets = await memoryTargets?.call() ?? const [];
+      } catch (_) {
+        targets = const []; // a tab list that cannot be built is not fatal
+      }
+      _tabs = await CdpMemory.sample(targets);
       _memoryAt = DateTime.now();
     } finally {
       _memoryBusy = false;

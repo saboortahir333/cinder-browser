@@ -1,10 +1,57 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:saboor_browser/diagnostics/cdp_memory.dart';
 import 'package:saboor_browser/diagnostics/perf_probe.dart';
+
+import 'support/fake_cdp.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('per-tab memory', () {
+    test('samples the tabs the shell offers', () async {
+      final cdp = FakeCdp()
+        ..replies['Performance.getMetrics'] = {
+          'metrics': [
+            {'name': 'JSHeapUsedSize', 'value': 4096},
+          ],
+        };
+      final p = PerfProbe()
+        ..memoryTargets = () async => [
+          MemoryTarget(id: 'tab1', url: 'https://example.com/a?token=SECRET', transport: cdp),
+        ];
+      await p.sampleMemory();
+      expect(p.tabMemory.single.host, 'example.com');
+      expect(p.tabMemory.single.jsHeapUsedBytes, 4096);
+      expect(jsonEncode(p.buildReport()), isNot(contains('SECRET')));
+      p.dispose();
+    });
+
+    test('with no source of tabs it reports none', () async {
+      final p = PerfProbe();
+      await p.sampleMemory();
+      expect(p.tabMemory, isEmpty);
+      p.dispose();
+    });
+
+    test('stopping drops the tab source so the shell is not kept alive', () async {
+      final p = PerfProbe();
+      p.memoryTargets = () async => const [];
+      p.start(); // takes a first memory sample at once
+      p.stop();
+      expect(p.memoryTargets, isNull);
+      await Future<void>.delayed(const Duration(milliseconds: 20)); // let it finish
+      p.dispose();
+    });
+
+    test('a failing source leaves the list empty instead of throwing', () async {
+      final p = PerfProbe()..memoryTargets = () async => throw StateError('tabs gone');
+      await p.sampleMemory();
+      expect(p.tabMemory, isEmpty);
+      p.dispose();
+    });
+  });
 
   group('frame statistics', () {
     test('counts slow, janky and frozen frames', () {

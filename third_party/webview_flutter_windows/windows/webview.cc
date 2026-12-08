@@ -5,6 +5,7 @@
 #include <format>
 #include <iostream>
 
+#include "util/cdp_policy.h"
 #include "util/composition.desktop.interop.h"
 #include "util/string_converter.h"
 #include "util/surface_geometry.h"
@@ -108,6 +109,15 @@ Webview::~Webview() {
   // LostFocus, and by destruction time the owning bridge's event sink may
   // already be gone.
   focus_changed_callback_ = nullptr;
+  // Same for DevTools events: unhook them while the callback target is alive.
+  cdp_event_callback_ = nullptr;
+  for (auto& entry : cdp_subscriptions_) {
+    if (entry.second.receiver) {
+      entry.second.receiver->remove_DevToolsProtocolEventReceived(
+          entry.second.token);
+    }
+  }
+  cdp_subscriptions_.clear();
   if (webview_controller_) {
     // Explicitly close the controller so WebView2 tears down the browser
     // windows that were reparented into the Flutter view's window tree.
@@ -533,6 +543,118 @@ bool Webview::OpenDevTools() {
     return false;
   }
   webview_->OpenDevToolsWindow();
+  return true;
+}
+
+void Webview::CallDevToolsProtocol(const std::string& method,
+                                   const std::string& params_json,
+                                   const std::string& session_id,
+                                   CdpCallCallback callback) {
+  if (!IsValid() || !webview_) {
+    return callback(false, "The webview is not available.");
+  }
+  if (!util::IsCdpMethodAllowed(method)) {
+    return callback(false, "This DevTools method is not permitted.");
+  }
+  if (params_json.size() > util::kMaxCdpParamsBytes) {
+    return callback(false, "The DevTools parameters are too large.");
+  }
+
+  const auto wmethod = util::Utf16FromUtf8(method);
+  const auto wparams = util::Utf16FromUtf8(params_json);
+  const auto handler = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+      [callback](HRESULT error_code, LPCWSTR result_json) -> HRESULT {
+        // Invoked exactly once by WebView2 when the call was accepted.
+        if (FAILED(error_code)) {
+          const std::string detail = util::Utf8FromUtf16(result_json);
+          callback(false, detail.empty() ? "The DevTools call failed."
+                                         : detail);
+          return S_OK;
+        }
+        std::string json = util::Utf8FromUtf16(result_json);
+        if (json.size() > util::kMaxCdpMessageBytes) {
+          callback(false, "The DevTools reply is too large.");
+          return S_OK;
+        }
+        callback(true, json);
+        return S_OK;
+      });
+
+  HRESULT hr = E_FAIL;
+  if (session_id.empty()) {
+    hr = webview_->CallDevToolsProtocolMethod(wmethod.c_str(), wparams.c_str(),
+                                              handler.Get());
+  } else {
+    auto webview11 = webview_.try_query<ICoreWebView2_11>();
+    if (!webview11) {
+      return callback(false,
+                      "This WebView2 runtime cannot address DevTools sessions.");
+    }
+    const auto wsession = util::Utf16FromUtf8(session_id);
+    hr = webview11->CallDevToolsProtocolMethodForSession(
+        wsession.c_str(), wmethod.c_str(), wparams.c_str(), handler.Get());
+  }
+  // When the call is not accepted the handler is never run, so report here.
+  if (FAILED(hr)) {
+    callback(false, "The DevTools call was rejected.");
+  }
+}
+
+bool Webview::SubscribeDevToolsProtocolEvent(const std::string& event_name) {
+  if (!IsValid() || !webview_ || !util::IsCdpEventAllowed(event_name)) {
+    return false;
+  }
+  if (cdp_subscriptions_.find(event_name) != cdp_subscriptions_.end()) {
+    return true;
+  }
+
+  CdpSubscription subscription;
+  const auto wname = util::Utf16FromUtf8(event_name);
+  if (FAILED(webview_->GetDevToolsProtocolEventReceiver(
+          wname.c_str(), subscription.receiver.put())) ||
+      !subscription.receiver) {
+    return false;
+  }
+
+  const HRESULT hr = subscription.receiver->add_DevToolsProtocolEventReceived(
+      Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+          [this, event_name](
+              ICoreWebView2* sender,
+              ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args)
+              -> HRESULT {
+            if (!cdp_event_callback_) {
+              return S_OK;
+            }
+            wil::unique_cotaskmem_string params;
+            if (FAILED(args->get_ParameterObjectAsJson(&params))) {
+              return S_OK;
+            }
+            std::string params_json = util::Utf8FromUtf16(params.get());
+            if (params_json.size() > util::kMaxCdpMessageBytes) {
+              return S_OK;
+            }
+            // The session id is only on the Args2 interface; events from the
+            // page itself carry none.
+            std::string session_id;
+            wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>
+                event_args(args);
+            auto args2 = event_args.try_query<
+                ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>();
+            if (args2) {
+              wil::unique_cotaskmem_string session;
+              if (SUCCEEDED(args2->get_SessionId(&session)) && session) {
+                session_id = util::Utf8FromUtf16(session.get());
+              }
+            }
+            cdp_event_callback_(event_name, params_json, session_id);
+            return S_OK;
+          })
+          .Get(),
+      &subscription.token);
+  if (FAILED(hr)) {
+    return false;
+  }
+  cdp_subscriptions_.emplace(event_name, std::move(subscription));
   return true;
 }
 

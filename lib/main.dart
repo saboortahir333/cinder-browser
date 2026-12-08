@@ -15,13 +15,17 @@ import 'package:saboor_browser/ui/chrome/panels.dart';
 import 'package:saboor_browser/ui/chrome/fullscreen_ui.dart';
 import 'package:saboor_browser/ui/chrome/window_chrome.dart';
 import 'package:saboor_browser/security/site_data.dart';
+import 'package:saboor_browser/diagnostics/cdp_memory.dart';
 import 'package:saboor_browser/diagnostics/perf_benchmark.dart';
 import 'package:saboor_browser/diagnostics/perf_hud.dart';
 import 'package:saboor_browser/diagnostics/perf_probe.dart';
 import 'package:saboor_browser/diagnostics/devtools_attach.dart';
 import 'package:saboor_browser/rendering/compat_mode.dart';
 import 'package:saboor_browser/rendering/compat_page_view.dart';
-import 'package:saboor_browser/rendering/compat_service.dart';
+import 'package:saboor_browser/rendering/cdp_connection.dart' show CdpTransport;
+import 'package:saboor_browser/rendering/native_cdp_transport.dart';
+import 'package:saboor_browser/rendering/tab_cdp.dart';
+import 'package:saboor_browser/rendering/webview_cdp_host.dart';
 import 'package:saboor_browser/ui/start/start_widgets.dart';
 import 'package:saboor_browser/ui/wallpapers/cinder_wallpapers.dart';
 import 'package:saboor_browser/src/rust/frb_generated.dart';
@@ -63,7 +67,10 @@ import 'package:saboor_browser/utils/download_paths.dart';
 import 'package:saboor_browser/security/site_permissions.dart';
 import 'package:saboor_browser/ui/site_permissions_ui.dart';
 import 'package:saboor_browser/security/filter_lists.dart';
+import 'package:saboor_browser/rendering/screencast_session.dart' show kScreencastEvents;
+import 'package:saboor_browser/security/page_shield.dart' show kShieldEvents;
 import 'package:saboor_browser/security/request_filter.dart';
+import 'package:saboor_browser/security/protection_state.dart';
 import 'package:saboor_browser/security/request_policy.dart';
 import 'package:saboor_browser/security/page_messages.dart';
 import 'package:saboor_browser/security/webview_runtime.dart';
@@ -479,12 +486,39 @@ class _BrowserTab {
   bool canGoBack = false;
   bool canGoForward = false;
 
+  /// This tab's in-process DevTools connection (no network port involved),
+  /// attached on first use. It always talks to the current [controller].
+  ///
+  /// It subscribes to the request shield's events up front: they only flow once
+  /// the shield enables interception, and the one connection serves the shield,
+  /// site-data clearing, the memory probe, the compatibility renderer and the
+  /// docked DevTools panel alike. The screencast's frame event is subscribed
+  /// here too, since a native subscription cannot be added later.
+  late final TabCdp _cdp = TabCdp(
+    () => NativeCdpTransport.attach(WebviewCdpHost(controller), [
+      ...kShieldEvents,
+      ...kScreencastEvents,
+    ]),
+  );
+
+  /// The connection for site-data and diagnostic calls, or null when the tab
+  /// has no live webview (sleeping, not initialised yet, or closing).
+  Future<CdpTransport?> devTools() =>
+      sleeping || !isInitialized ? Future.value(null) : _cdp.acquire();
+
+  /// The same connection, for the request shield, which must attach while the
+  /// webview is still being set up (before [isInitialized], before any
+  /// navigation).
+  Future<CdpTransport?> devToolsForShield() =>
+      sleeping ? Future.value(null) : _cdp.acquire();
+
   Future<void> dispose() async {
     ExtensionRuntime.instance.detach(controller);
     // Whatever this tab was still downloading stops with it: say so in the
     // list instead of leaving a spinner or a Resume button that does nothing.
     DownloadService.instance.releaseOwner(controller);
     await _cancelSubscriptions();
+    await _cdp.release();
     await controller.dispose();
   }
 
@@ -540,6 +574,10 @@ class _BrowserTab {
     if (DownloadService.instance.liveCountFor(controller) > 0) return;
     pendingUrl = savedUrl;
     await _cancelSubscriptions();
+    // The connection belongs to the webview that is about to go. Its
+    // bookkeeping resets right here, in the same synchronous stretch as the
+    // controller swap below, so nothing can attach to the old webview between.
+    final released = _cdp.release();
     final old = controller;
     controller = WebviewController();
     initialization = null;
@@ -548,6 +586,7 @@ class _BrowserTab {
     canGoBack = false;
     canGoForward = false;
     sleeping = true;
+    await released;
     await old.dispose();
   }
 
@@ -629,25 +668,15 @@ class _BrowserShellState extends State<BrowserShell>
   // GPU). Local-only preference: it depends on the machine, not the account.
   CompatPreference _compatPreference = CompatPreference.auto;
   final bool _remoteSession = isRemoteSession();
-  CompatRenderService? _compatService;
 
-  /// Link to the engine's DevTools port, shared by compatibility rendering and
-  /// the docked DevTools panel (both must find a tab's engine target).
-  CompatRenderService get _engine => _compatService ??= CompatRenderService(
-    port: AppServices.launch.devToolsPort,
-  );
-
-  /// Marks [tab]'s page so the engine target can be found (see
-  /// [markTabScript]); the page's own window.name is restored afterwards.
-  Future<void> _markTab(_BrowserTab tab, String marker) async {
-    await tab.controller.executeScript(markTabScript(marker));
-  }
-
+  // The compatibility renderer talks to each tab's webview over the tab's own
+  // in-process DevTools connection, so it needs no network port and no way to
+  // find the tab in the engine: it can always attach.
   bool get _compatActive => shouldUseCompat(
     _compatPreference,
     remoteSession: _remoteSession,
     softwareGpu: softwareRenderingRequested(),
-    canAttach: AppServices.launch.devToolsPort != 0,
+    canAttach: true,
   );
 
   Future<void> _loadCompatPreference() async {
@@ -746,14 +775,23 @@ class _BrowserShellState extends State<BrowserShell>
 
   final RequestPolicy _requestPolicy = RequestPolicy();
   RequestFilter? _requestFilter;
+
+  /// True only while the request filter is attached to the engine. The site
+  /// panel reads this, so it never claims protection that is not running.
+  final ValueNotifier<bool> _filterUp = ValueNotifier<bool>(false);
+  Timer? _filterRetryTimer;
+  int _filterRetries = 0;
+  Future<void> _filterSync = Future<void>.value();
   final FilterLists _filterLists = FilterLists();
   final Completer<void> _webviewUp = Completer<void>();
   final Completer<void> _shieldsReady = Completer<void>();
 
-  /// Starts HTTPS-only, tracker blocking and the deceptive-site list once the
-  /// first WebView exists (its DevTools port is what the filter attaches to).
+  /// Build-time switch (`--dart-define=CINDER_NO_SHIELDS=true`) that turns
+  /// request filtering off entirely; see [_anyShieldOn].
   static const bool _shieldsCompiledOut = bool.fromEnvironment('CINDER_NO_SHIELDS');
 
+  /// Starts HTTPS-only, tracker blocking and the deceptive-site list. Each tab
+  /// gets its own request shield over its in-process DevTools connection.
   Future<void> _startShields() async {
     try {
       _searchSuggestionsOn = await PrefsStore.instance.getBool('search_suggestions') ?? true;
@@ -766,7 +804,8 @@ class _BrowserShellState extends State<BrowserShell>
       // and the first page can start right away. The big cached lists load in
       // the background below and take over when ready.
       await rust_adblock.adblockLoad(lists: [FilterLists.builtIn]);
-      await _webviewUp.future.timeout(const Duration(seconds: 10), onTimeout: () {});
+      // Tabs attach their own shield as they are created (see _initializeTab);
+      // this covers the ones that already exist.
       await _syncRequestFilter();
     } catch (_) {
       // Shields degrade silently; browsing keeps working.
@@ -783,6 +822,18 @@ class _BrowserShellState extends State<BrowserShell>
 
   // ----- performance monitor -------------------------------------------------
 
+  /// The open tabs for the per-tab memory read, each with its own in-process
+  /// DevTools connection. Sleeping tabs have no page to read and are left out.
+  Future<List<MemoryTarget>> _memoryTargets() async {
+    final out = <MemoryTarget>[];
+    for (final tab in List<_BrowserTab>.of(_tabs)) {
+      if (tab.url.isEmpty) continue;
+      final cdp = await tab.devTools();
+      if (cdp != null) out.add(MemoryTarget(id: tab.id, url: tab.url, transport: cdp));
+    }
+    return out;
+  }
+
   void _togglePerfHud() {
     if (_isPrivate) {
       _showBlocked('The performance monitor is not available in private windows.');
@@ -791,7 +842,7 @@ class _BrowserShellState extends State<BrowserShell>
     final probe = PerfProbe.instance;
     setState(() => _perfHudOpen = !_perfHudOpen);
     if (_perfHudOpen) {
-      probe.devtoolsPort = AppServices.launch.devToolsPort;
+      probe.memoryTargets = _memoryTargets;
       probe.start();
     } else {
       _benchmarkCancelled = true;
@@ -803,8 +854,7 @@ class _BrowserShellState extends State<BrowserShell>
   /// the HTTP cache disabled, and stores the comparison on the probe.
   Future<void> _runPerfBenchmark() async {
     if (_benchmarkStatus.value != null || _isPrivate) return;
-    final filter = _requestFilter;
-    if (filter == null || !filter.connected) {
+    if (_requestFilter == null || !_filterUp.value) {
       _showBlocked(
         'Shields are not active, so there is nothing to compare. Turn on '
         'tracker blocking or HTTPS-only mode first.',
@@ -868,7 +918,7 @@ class _BrowserShellState extends State<BrowserShell>
     final path = Platform.environment['CINDER_PERF_DUMP'];
     if (path == null || path.isEmpty || _isPrivate) return;
     final probe = PerfProbe.instance;
-    probe.devtoolsPort = AppServices.launch.devToolsPort;
+    probe.memoryTargets = _memoryTargets;
     probe.start();
     _perfDumpTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       try {
@@ -879,21 +929,90 @@ class _BrowserShellState extends State<BrowserShell>
 
   Timer? _perfDumpTimer;
 
+  /// False in a build made with `--dart-define=CINDER_NO_SHIELDS=true`: every
+  /// place that attaches a shield (tabs, extension popups, the periodic sync)
+  /// asks this first, so such a build puts nothing in the request path and the
+  /// UI reports the filter as not running. Used to measure page loads with
+  /// filtering compiled out (docs/performance.md).
   bool get _anyShieldOn =>
-      _requestPolicy.httpsOnly || _requestPolicy.blockTrackers || _requestPolicy.blockMalware;
+      !_shieldsCompiledOut &&
+      (_requestPolicy.httpsOnly || _requestPolicy.blockTrackers || _requestPolicy.blockMalware);
 
-  /// Attaches the request filter only while a protection is on, so turning
-  /// everything off removes it from the request path entirely.
-  Future<void> _syncRequestFilter() async {
-    final port = AppServices.launch.devToolsPort;
-    if (_anyShieldOn) {
-      if (port == 0 || _requestFilter != null) return;
-      final f = RequestFilter(port: port, policy: _requestPolicy);
-      if (await f.start()) _requestFilter = f;
-    } else {
-      _requestFilter?.dispose();
+  /// Keeps a request shield on every live tab while a protection is on, and
+  /// removes them all when everything is off, so nothing stays in the request
+  /// path. A tab whose shield cannot attach, or loses its connection, is
+  /// retried with a growing delay, and [_filterUp] stays false meanwhile so the
+  /// UI does not claim protection that is not running.
+  Future<void> _syncRequestFilter() {
+    // One at a time: a settings toggle and a retry must not race each other.
+    return _filterSync = _filterSync.then((_) => _applyRequestFilter()).catchError((_) {});
+  }
+
+  /// Tabs that have a live webview to protect (not sleeping).
+  Iterable<_BrowserTab> get _shieldableTabs => _tabs.where((t) => !t.sleeping && t.isInitialized);
+
+  Future<void> _applyRequestFilter() async {
+    if (!mounted) return;
+    if (!_anyShieldOn) {
+      _filterRetryTimer?.cancel();
+      _filterRetries = 0;
+      final old = _requestFilter;
       _requestFilter = null;
+      _filterUp.value = false;
+      await old?.dispose();
+      return;
     }
+    final f = _requestFilter ??= RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
+    var all = true;
+    for (final tab in List<_BrowserTab>.of(_shieldableTabs)) {
+      if (!f.isLive(tab.id) && !await _armShield(tab)) all = false;
+      if (!mounted || !identical(_requestFilter, f)) return; // switched off meanwhile
+    }
+    _refreshFilterUp();
+    if (all) {
+      _filterRetries = 0;
+      _filterRetryTimer?.cancel();
+    } else {
+      _scheduleFilterRetry();
+    }
+  }
+
+  /// Puts the request shield on [tab]'s webview. For a new tab this runs
+  /// before its first navigation; false means it is not protected.
+  Future<bool> _armShield(_BrowserTab tab) async {
+    final f = _requestFilter;
+    if (f == null) return false;
+    final cdp = await tab.devToolsForShield();
+    if (cdp == null) return false;
+    return f.attach(tab.id, cdp, url: tab.url);
+  }
+
+  /// True only while protection is wanted and every live tab is shielded.
+  void _refreshFilterUp() {
+    final f = _requestFilter;
+    if (!mounted) return;
+    _filterUp.value = _anyShieldOn && f != null && _shieldableTabs.every((t) => f.isLive(t.id));
+  }
+
+  void _onShieldLost(Object key) {
+    if (!mounted) return;
+    // A tab that was closed or put to sleep takes its connection with it: that
+    // is expected, not a loss of protection.
+    final expected = !_tabs.any((t) => t.id == key && !t.sleeping);
+    _refreshFilterUp();
+    if (expected) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(
+      content: Text('Tracker blocking paused on a tab: lost the link to the browser engine. Reconnecting…'),
+    ));
+    _scheduleFilterRetry();
+  }
+
+  void _scheduleFilterRetry() {
+    _filterRetryTimer?.cancel();
+    if (!mounted || !_anyShieldOn) return;
+    _filterRetryTimer = Timer(filterRetryDelay(_filterRetries++), () {
+      if (mounted) unawaited(_syncRequestFilter());
+    });
   }
 
   bool _shieldsOnFor(String url) {
@@ -1008,6 +1127,8 @@ class _BrowserShellState extends State<BrowserShell>
         shieldsOn: _shieldsOnFor(url),
         onShieldsChanged: (on) => _setShieldsFor(url, on),
         blockedCount: _requestFilter?.blockedByHost[Uri.tryParse(url)?.host ?? ''] ?? 0,
+        trackersEnabled: _requestPolicy.blockTrackers,
+        filterConnected: _filterUp,
         store: _sitePerms,
         onClearData: () => Navigator.pop(ctx, 'clear'),
         onPrivacySettings: () => Navigator.pop(ctx, 'privacy'),
@@ -1054,7 +1175,9 @@ class _BrowserShellState extends State<BrowserShell>
       ),
     );
     if (go != true || !mounted) return;
-    final done = await SiteData.clearForOrigin(port: AppServices.launch.devToolsPort, origin: origin);
+    // Through this tab's own webview: any page can clear any origin's storage.
+    final cdp = await tab.devTools();
+    final done = cdp != null && await SiteData.clearForOrigin(transport: cdp, origin: origin);
     if (!mounted) return;
     if (done) {
       if (identical(_activeTab, tab) && tab.url.isNotEmpty) unawaited(tab.controller.reload());
@@ -1652,28 +1775,6 @@ class _BrowserShellState extends State<BrowserShell>
     } catch (_) {}
   }
 
-  void _togglePinShortcut(String url) {
-    setState(() {
-      if (_pinnedShortcutUrls.contains(url)) {
-        _pinnedShortcutUrls.remove(url);
-      } else {
-        _pinnedShortcutUrls.add(url);
-      }
-    });
-    unawaited(_saveShortcuts());
-  }
-
-  void _removeShortcut(int index) {
-    if (index >= 0 && index < _homeShortcuts.length) {
-      final removed = _homeShortcuts[index];
-      setState(() {
-        _homeShortcuts.removeAt(index);
-        _pinnedShortcutUrls.remove(removed.$2);
-      });
-      unawaited(_saveShortcuts());
-    }
-  }
-
   Future<void> _showEditShortcutDialog({int? editIndex}) async {
     final isEditing =
         editIndex != null &&
@@ -2127,6 +2228,7 @@ class _BrowserShellState extends State<BrowserShell>
       onOpenTab: (url) => unawaited(_createTab(url: url)),
       onClose: _closeExtensionPopup,
       activeTabInfo: _activeTabForExtensions,
+      protect: (c) => _protectPopup(ext.id, c),
     );
     setState(() => _popup = session);
     try {
@@ -2147,6 +2249,7 @@ class _BrowserShellState extends State<BrowserShell>
       onOpenTab: (url) => unawaited(_createTab(url: url)),
       onClose: _closeExtensionPopup,
       activeTabInfo: _activeTabForExtensions,
+      protect: (c) => _protectPopup(ext.id, c),
     )..size.value = const Size(640, 520);
     setState(() => _popup = session);
     try {
@@ -2154,6 +2257,15 @@ class _BrowserShellState extends State<BrowserShell>
     } catch (_) {
       _closeExtensionPopup();
     }
+  }
+
+  /// An extension popup is a page too: it gets the same request shield. The
+  /// shield ends with the popup's webview (its connection closes with it).
+  Future<void> _protectPopup(String extensionId, WebviewController c) async {
+    if (!_anyShieldOn || !mounted) return;
+    final f = _requestFilter ??= RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
+    final cdp = await NativeCdpTransport.attach(WebviewCdpHost(c), kShieldEvents);
+    await f.attach('extension-popup:$extensionId', cdp);
   }
 
   void _closeExtensionPopup() {
@@ -3229,7 +3341,6 @@ class _BrowserShellState extends State<BrowserShell>
     _benchmarkCancelled = true;
     PerfProbe.instance.stop();
     _benchmarkStatus.dispose();
-    unawaited(_compatService?.dispose());
     _saveSessionNow();
     unawaited(AppServices.cloud.flush());
     if (_isPrivate) {
@@ -3250,7 +3361,10 @@ class _BrowserShellState extends State<BrowserShell>
     _urlFocusNode.dispose();
     _shellFocusNode.dispose();
     _perfDumpTimer?.cancel();
-    _requestFilter?.dispose();
+    _filterRetryTimer?.cancel();
+    unawaited(_requestFilter?.dispose());
+    _requestFilter = null;
+    _filterUp.dispose();
     unawaited(_devToolsController?.dispose() ?? Future<void>.value());
     for (final tab in [..._tabs, ..._downloadTabs]) {
       unawaited(tab.dispose());
@@ -3508,9 +3622,16 @@ class _BrowserShellState extends State<BrowserShell>
     try {
       await tab.controller.initialize();
       if (!_webviewUp.isCompleted) _webviewUp.complete();
-      // Hold the very first navigation until request filtering is attached
-      // (bounded wait: a broken filter must never block browsing).
+      // Hold the very first navigation until request filtering is attached to
+      // this webview (bounded waits: a broken filter must never block
+      // browsing; a tab that could not be shielded is retried and shown as
+      // unprotected meanwhile).
       await _shieldsReady.future.timeout(const Duration(seconds: 5), onTimeout: () {});
+      if (_anyShieldOn && mounted) {
+        _requestFilter ??= RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
+        final armed = await _armShield(tab).timeout(const Duration(seconds: 5), onTimeout: () => false);
+        if (!armed) _scheduleFilterRetry();
+      }
       await tab.controller.setDefaultContextMenusEnabled(false);
       await tab.controller.setPopupWindowPolicy(WebviewPopupWindowPolicy.deny);
       tab.downloadSubscription = tab.controller.onDownloadEvent.listen(
@@ -3540,10 +3661,12 @@ class _BrowserShellState extends State<BrowserShell>
         onError: (_) {},
       );
       tab.isInitialized = true;
+      _refreshFilterUp(); // this tab now counts: is it shielded?
       unawaited(ExtensionRuntime.instance.attach(tab.controller));
 
       tab.urlSubscription = tab.controller.url.listen((url) {
         tab.url = url;
+        _requestFilter?.pageUrlChanged(tab.id, url);
         _pw?.pageNavigated(tab.id);
         tab.error = null;
         if (url.isNotEmpty && url != 'about:blank') tab.hasCommittedPage = true;
@@ -4866,6 +4989,7 @@ class _BrowserShellState extends State<BrowserShell>
               Column(
                 children: [
                   if (!fullscreen.windowFullscreen) _buildChromeHeader(tab),
+                  if (_devToolsPort != 0) _buildDevToolsPortNotice(),
                   if (_findOpen) _buildFindBar(),
                   Expanded(
                     child: Row(
@@ -4956,7 +5080,41 @@ class _BrowserShellState extends State<BrowserShell>
     );
   }
 
+  /// The engine's loopback DevTools port; 0 unless Cinder was started with
+  /// `--cinder-devtools` (the app itself never needs it).
   int get _devToolsPort => AppServices.launch.devToolsPort;
+
+  /// Shown for as long as the port is open, whatever the user is doing: a
+  /// debugging port lets any program on this PC drive the browser, so it must
+  /// never be open without the person knowing.
+  Widget _buildDevToolsPortNotice() {
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      label: kDevToolsPortNotice,
+      child: Container(
+        key: const ValueKey('devtools-port-notice'),
+        width: double.infinity,
+        color: const Color(0xFFFFD54F),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+        child: Row(
+          children: [
+            const Icon(Icons.warning_amber_rounded, size: 16, color: Colors.black87),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '$kDevToolsPortNotice (127.0.0.1:$_devToolsPort)',
+                style: const TextStyle(color: Colors.black87, fontSize: 12),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   WebviewController? _devToolsController;
   bool _devToolsOpen = false;
   bool _devToolsReady = false;
@@ -4973,7 +5131,7 @@ class _BrowserShellState extends State<BrowserShell>
     final tab = _activeTab;
     if (tab == null || !tab.isInitialized) return;
     if (_devToolsPort == 0) {
-      _showBlocked('DevTools is not available in this window.');
+      _showBlocked(kDevToolsOffMessage);
       return;
     }
     setState(() {
@@ -4998,19 +5156,18 @@ class _BrowserShellState extends State<BrowserShell>
 
   int _devToolsAttachSeq = 0;
 
-  /// Connects the docked DevTools panel to [tab]. The tab is found in the
-  /// engine by marker (not by URL), and the start page, which has nothing to
+  /// Connects the docked DevTools panel to [tab]. The tab's own connection
+  /// names its engine target (no URL matching, no script in the page), and the
+  /// start page, which has nothing to
   /// inspect, gets a plain note instead of an error. The panel attaches by
   /// itself once that tab loads a page.
   Future<void> _attachDevTools(_BrowserTab tab) async {
     final seq = ++_devToolsAttachSeq; // a newer attach supersedes this one
     try {
       final result = await resolveDevToolsAttach(
-        engine: _engine,
+        transport: tab.devTools,
         port: _devToolsPort,
-        tabId: tab.id,
         tabUrl: tab.url,
-        mark: (marker) => _markTab(tab, marker),
       );
       if (!mounted || !_devToolsOpen || seq != _devToolsAttachSeq) return;
       switch (result) {
@@ -6466,7 +6623,6 @@ class _BrowserShellState extends State<BrowserShell>
     // Compatibility rendering: the normal Webview stays mounted underneath
     // (it keeps WebView2 sized to this area) and the engine's own frames are
     // drawn on top, with input sent back over DevTools.
-    final service = _engine;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -6474,11 +6630,9 @@ class _BrowserShellState extends State<BrowserShell>
         Positioned.fill(
           child: CompatPageView(
             key: ValueKey('compat-${tab.id}'),
-            service: service,
-            tabId: tab.id,
-            url: tab.url,
-            // Reads tab.controller when called: a woken tab gets a new one.
-            mark: (marker) => _markTab(tab, marker),
+            // The tab's own connection, asked for again on every restart: a
+            // woken tab has a new webview and so a new connection.
+            transport: tab.devTools,
             background: _palette.chrome,
             foreground: _palette.ink,
             // The hidden default renderer needn't spend effort on frames.

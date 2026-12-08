@@ -99,7 +99,13 @@ void main() {
     final port = RegExp(r'--remote-debugging-port=(\d+)')
         .firstMatch(Platform.environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] ?? '')
         ?.group(1);
-    expect(port, isNotNull);
+    // The engine's debugging port is opt-in (the app never needs it): this
+    // test inspects the page from outside, so run it with CINDER_DEVTOOLS=1.
+    expect(
+      port,
+      isNotNull,
+      reason: 'the debugging port is opt-in: run with CINDER_DEVTOOLS=1',
+    );
     await app.main(['--profile=e2e', '--cinder-devtools-port=$port', origin]);
     await pumpFor(tester, const Duration(seconds: 6));
     expect(hits, contains('GET /'), reason: 'the app loaded the test page');

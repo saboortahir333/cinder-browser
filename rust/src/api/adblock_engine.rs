@@ -38,6 +38,8 @@ pub fn adblock_load(lists: Vec<String>) -> u32 {
 pub fn adblock_should_block(url: String, source_url: String, request_type: String) -> bool {
     let kind = match request_type.to_ascii_lowercase().as_str() {
         "document" => "document",
+        // A frame (iframe) inside the page: matched by `$subdocument` rules.
+        "subdocument" | "sub_frame" => "sub_frame",
         "stylesheet" => "stylesheet",
         "image" => "image",
         "media" => "media",
@@ -98,6 +100,22 @@ mod tests {
             "https://tracker.test/p.gif".into(),
             "https://tracker.test/".into(),
             "Image".into()
+        ));
+    }
+
+    #[test]
+    fn frames_match_subdocument_rules() {
+        adblock_load(vec!["||adframe.test^$subdocument".into()]);
+        assert!(adblock_should_block(
+            "https://adframe.test/ad.html".into(),
+            "https://news.test/".into(),
+            "SubDocument".into()
+        ));
+        // The same host as a script is not covered by a subdocument-only rule.
+        assert!(!adblock_should_block(
+            "https://adframe.test/a.js".into(),
+            "https://news.test/".into(),
+            "Script".into()
         ));
     }
 

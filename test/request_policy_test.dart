@@ -47,6 +47,46 @@ void main() {
     expect(script(), isA<AllowRequest>());
   });
 
+  group('frames inside a page', () {
+    RequestDecision frame(RequestPolicy policy, String url, {String top = 'https://news.org/'}) =>
+        policy.decide(url: url, documentUrl: top, resourceType: 'Document', subframe: true);
+
+    test('an ad frame is blocked like any other sub-resource', () {
+      final policy = p();
+      expect(frame(policy, 'https://ads.example/frame.html'), isA<BlockRequest>());
+      expect(frame(policy, 'https://news.org/embed'), isA<AllowRequest>());
+      // The same address as the page the user asked for still loads.
+      expect(doc(policy, 'https://ads.example/'), isA<AllowRequest>());
+    });
+
+    test('the matcher is told it is a frame, with the top-level page as source', () {
+      final seen = <List<String>>[];
+      final policy = RequestPolicy(matcher: (u, s, t) {
+        seen.add([u, s, t]);
+        return false;
+      });
+      frame(policy, 'https://cdn.example/f.html', top: 'https://news.org/a');
+      expect(seen.single, ['https://cdn.example/f.html', 'https://news.org/a', RequestPolicy.subdocumentType]);
+    });
+
+    test('the page exception covers its frames; turning trackers off does too', () {
+      final policy = p();
+      policy.shieldsOff.add('news.org');
+      expect(frame(policy, 'https://ads.example/frame.html'), isA<AllowRequest>());
+      policy.shieldsOff.clear();
+      policy.blockTrackers = false;
+      expect(frame(policy, 'https://ads.example/frame.html'), isA<AllowRequest>());
+    });
+
+    test('http frames are upgraded and malware frames warned, whatever the page', () {
+      final policy = p();
+      expect(frame(policy, 'http://widgets.example.org/x'), isA<UpgradeRequest>());
+      expect(frame(policy, 'https://evil.test/x'), isA<WarnRequest>());
+      policy.shieldsOff.add('news.org');
+      expect(frame(policy, 'https://evil.test/x'), isA<AllowRequest>());
+    });
+  });
+
   test('malware hosts and subdomains are warned', () {
     final policy = p();
     expect(doc(policy, 'https://evil.test/'), isA<WarnRequest>());

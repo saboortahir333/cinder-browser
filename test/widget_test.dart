@@ -4,6 +4,8 @@ import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:saboor_browser/main.dart';
 import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/services/app_services.dart'
+    show AppServices, LaunchOptions;
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart' show UrlBarFrame;
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
@@ -25,6 +27,41 @@ void main() {
   setUp(() {
     SharedPreferencesAsyncPlatform.instance =
         InMemorySharedPreferencesAsync.empty();
+  });
+
+  group('DevTools port notice', () {
+    tearDown(() => AppServices.launch = const LaunchOptions());
+
+    Future<void> pumpShell(WidgetTester tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: BrowserShell(
+            palette: palette,
+            onPaletteSelected: _ignorePalette,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+    }
+
+    testWidgets('a normal launch shows no notice (the port is closed)', (
+      tester,
+    ) async {
+      AppServices.launch = const LaunchOptions();
+      await pumpShell(tester);
+      expect(find.byKey(const ValueKey('devtools-port-notice')), findsNothing);
+    });
+
+    testWidgets('the opt-in launch says on screen that the port is open', (
+      tester,
+    ) async {
+      AppServices.launch = const LaunchOptions(devToolsPort: 50123);
+      await pumpShell(tester);
+      expect(find.byKey(const ValueKey('devtools-port-notice')), findsOneWidget);
+      expect(find.textContaining('127.0.0.1:50123'), findsOneWidget);
+      expect(find.textContaining('--cinder-devtools'), findsOneWidget);
+    });
   });
 
   testWidgets('browser shell shows its new-tab page', (tester) async {

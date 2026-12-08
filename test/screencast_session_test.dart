@@ -4,10 +4,13 @@ import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:saboor_browser/diagnostics/devtools_attach.dart';
 import 'package:saboor_browser/rendering/cdp_connection.dart';
 import 'package:saboor_browser/rendering/compat_input.dart';
-import 'package:saboor_browser/rendering/page_target_finder.dart';
 import 'package:saboor_browser/rendering/screencast_session.dart';
+
+import 'support/cdp_websocket.dart';
+import 'support/page_scoped_cdp.dart';
 
 /// Real headless Chrome speaking the same DevTools protocol WebView2 exposes.
 /// Skipped when Chrome isn't installed.
@@ -74,6 +77,9 @@ void main() {
   late String pageTarget;
   late String pageSession;
 
+  /// The page as the app sees a webview: one connection, no session ids.
+  late PageScopedCdp page;
+
   Future<dynamic> eval(String expr) async {
     final r = await cdp.send('Runtime.evaluate', {
       'expression': expr,
@@ -139,6 +145,7 @@ void main() {
               'flatten': true,
             }))['sessionId']
             as String;
+    page = PageScopedCdp(cdp, pageSession);
     await cdp.send('Page.enable', null, pageSession);
     await cdp.send('Page.navigate', {'url': html.uri.toString()}, pageSession);
     await until(
@@ -169,7 +176,7 @@ void main() {
 
   testWidgets('streams real page frames that show the page', (tester) async {
     await tester.runAsync(() async {
-      final s = ScreencastSession(cdp, pageTarget);
+      final s = ScreencastSession(page);
       await s.start(maxWidth: 800, maxHeight: 600);
       await until(() => s.image != null, what: 'first decoded frame');
       expect(s.error, isNull);
@@ -192,7 +199,7 @@ void main() {
   testWidgets('mouse clicks reach the page', (tester) async {
     await tester.runAsync(() async {
       await eval("document.title='start'");
-      final s = ScreencastSession(cdp, pageTarget);
+      final s = ScreencastSession(page);
       await s.start(maxWidth: 800, maxHeight: 600);
       await s.mouse(type: 'mouseMoved', x: 150, y: 130);
       await s.mouse(
@@ -223,7 +230,7 @@ void main() {
   ) async {
     await tester.runAsync(() async {
       await eval("document.getElementById('i').value=''");
-      final s = ScreencastSession(cdp, pageTarget);
+      final s = ScreencastSession(page);
       await s.start(maxWidth: 800, maxHeight: 600);
       // Focus the input with a real click.
       await s.mouse(
@@ -288,7 +295,7 @@ void main() {
   testWidgets('the wheel scrolls the page', (tester) async {
     await tester.runAsync(() async {
       await eval('window.scrollTo(0,0)');
-      final s = ScreencastSession(cdp, pageTarget);
+      final s = ScreencastSession(page);
       await s.start(maxWidth: 800, maxHeight: 600);
       await s.wheel(x: 600, y: 400, deltaX: 0, deltaY: 300);
       await until(
@@ -304,8 +311,7 @@ void main() {
   ) async {
     await tester.runAsync(() async {
       final s = ScreencastSession(
-        _NoScreencast(cdp),
-        pageTarget,
+        _NoScreencast(page),
         firstFrameTimeout: const Duration(milliseconds: 200),
       );
       await s.start(maxWidth: 800, maxHeight: 600);
@@ -316,7 +322,7 @@ void main() {
     });
   }, skip: skip);
 
-  testWidgets('finds the right tab among several by its marker', (
+  testWidgets('a page-level connection knows its own target, so DevTools needs no marker', (
     tester,
   ) async {
     await tester.runAsync(() async {
@@ -325,64 +331,73 @@ void main() {
           (await cdp.send('Target.createTarget', {'url': 'about:blank'}))['targetId']
               as String;
 
-      final found = await findPageTarget(
-        cdp,
-        marker: 'cinder-tab:abc',
-        // Same effect as WebviewController.executeScript on the real tab.
-        mark: () async => eval("window.name='cinder-tab:abc'"),
-      );
-      expect(found, pageTarget);
-      expect(found, isNot(other));
-      expect(await targetExists(cdp, pageTarget), isTrue);
-      expect(await targetExists(cdp, 'no-such-target'), isFalse);
+      final info = await page.send('Target.getTargetInfo');
+      expect((info['targetInfo'] as Map)['targetId'], pageTarget);
 
-      // No marker anywhere and no URL hint: nothing is guessed.
-      final none = await findPageTarget(
-        cdp,
-        marker: 'cinder-tab:missing',
-        mark: () async {},
+      final r = await resolveDevToolsAttach(
+        transport: () async => page,
+        port: 9222,
+        tabUrl: 'https://x.test/',
       );
-      expect(none, isNull);
+      expect(r, isA<DevToolsReady>());
+      final url = (r as DevToolsReady).frontendUrl;
+      expect(url, endsWith('/devtools/page/$pageTarget'));
+      expect(url, isNot(contains(other)));
 
       await cdp.send('Target.closeTarget', {'targetId': other});
     });
   }, skip: skip);
 
-  testWidgets("marking a tab leaves the page's own window.name intact", (
+  testWidgets("screencast frames arrive as the page's own events, with no session id", (
     tester,
   ) async {
     await tester.runAsync(() async {
-      await eval("window.name='hello'");
-      const marker = 'cinder-tab:keep';
-      final found = await findPageTarget(
-        cdp,
-        marker: marker,
-        // The same script the app runs through WebviewController.
-        mark: () async => eval(
-          "if(!window.name.startsWith('$marker|'))"
-          "window.name='$marker|'+window.name;",
-        ),
-      );
-      expect(found, pageTarget);
-      await until(
-        () async => await eval('window.name') == 'hello',
-        what: 'the original window.name to be restored',
-      );
-      // Marking twice (e.g. a retry) must not stack prefixes.
-      await findPageTarget(
-        cdp,
-        marker: marker,
-        mark: () async => eval(
-          "if(!window.name.startsWith('$marker|'))"
-          "window.name='$marker|'+window.name;",
-        ),
-      );
-      await until(
-        () async => await eval('window.name') == 'hello',
-        what: 'the name to be restored after a second find',
-      );
+      final frames = <CdpEvent>[];
+      final sub = page.events
+          .where((e) => e.method == 'Page.screencastFrame')
+          .listen(frames.add);
+      await page.send('Page.startScreencast', {'format': 'jpeg', 'quality': 50});
+      await until(() => frames.isNotEmpty, what: 'a screencast frame');
+      expect(frames.first.sessionId, isNull);
+      expect(frames.first.params['sessionId'], isA<int>(), reason: 'the ack id');
+      await page.send('Page.screencastFrameAck', {
+        'sessionId': frames.first.params['sessionId'],
+      });
+      await page.send('Page.stopScreencast');
+      await sub.cancel();
     });
   }, skip: skip);
+
+  test('every call and event the compat renderer and DevTools lookup use is allowed natively', () {
+    final header = File(
+      'third_party/webview_flutter_windows/windows/util/cdp_policy.h',
+    ).readAsStringSync();
+    Set<String> listed(String name) {
+      final start = header.indexOf('$name[] = {');
+      final end = header.indexOf('};', start);
+      return RegExp(
+        r'"([A-Za-z.]+)"',
+      ).allMatches(header.substring(start, end)).map((m) => m[1]!).toSet();
+    }
+
+    expect(
+      listed('kAllowedCdpMethods'),
+      containsAll([
+        'Page.startScreencast',
+        'Page.stopScreencast',
+        'Page.screencastFrameAck',
+        'Page.getLayoutMetrics',
+        'Page.captureScreenshot',
+        'Input.dispatchMouseEvent',
+        'Input.dispatchKeyEvent',
+        'Input.insertText',
+        'Target.getTargetInfo',
+      ]),
+    );
+    expect(listed('kAllowedCdpEvents'), containsAll(kScreencastEvents));
+    // Nothing in the compat path may run script or navigate.
+    expect(listed('kAllowedCdpMethods'), isNot(contains('Runtime.evaluate')));
+  });
 
   test('only editing shortcuts are forwarded; the browser keeps the rest', () {
     // Ctrl+T / Ctrl+L belong to the browser.

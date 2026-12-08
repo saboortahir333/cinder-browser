@@ -1,10 +1,8 @@
-import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:saboor_browser/security/site_data.dart';
+
+import 'support/fake_cdp.dart';
 
 void main() {
   group('SiteData.normalizeOrigin', () {
@@ -28,110 +26,95 @@ void main() {
   });
 
   group('SiteData.clearForOrigin', () {
-    test('refuses without a DevTools port or with a bad origin', () async {
-      expect(await SiteData.clearForOrigin(port: 0, origin: 'https://a.com'), isFalse);
-      expect(await SiteData.clearForOrigin(port: 9, origin: 'about:blank'), isFalse);
+    late FakeCdp cdp;
+
+    setUp(() {
+      cdp = FakeCdp()
+        ..replies['Network.getCookies'] = {
+          'cookies': [
+            {'name': 'sid', 'domain': 'shop.example.com', 'path': '/'},
+            {'name': 'pref', 'domain': '.example.com', 'path': '/cart'},
+            {'name': 'bare', 'domain': 'shop.example.com'},
+            {'domain': 'broken.example.com'},
+          ],
+        };
     });
 
-    test('returns false when nothing listens', () async {
-      final probe = await ServerSocket.bind('127.0.0.1', 0);
-      final port = probe.port;
-      await probe.close();
-      expect(await SiteData.clearForOrigin(port: port, origin: 'https://a.com'), isFalse);
+    test('refuses a bad origin without touching the engine', () async {
+      expect(await SiteData.clearForOrigin(transport: cdp, origin: 'about:blank'), isFalse);
+      expect(await SiteData.clearForOrigin(transport: cdp, origin: ''), isFalse);
+      expect(cdp.calls, isEmpty);
     });
 
-    test('clears storage and cookies of the site through the page session', () async {
-      final calls = <Map<String, dynamic>>[];
-      final server = await HttpServer.bind('127.0.0.1', 0);
-      addTearDown(() => server.close(force: true));
-      final port = server.port;
-      unawaited(() async {
-        await for (final req in server) {
-          if (req.uri.path == '/json/version') {
-            req.response
-              ..headers.contentType = ContentType.json
-              ..write(jsonEncode({'webSocketDebuggerUrl': 'ws://127.0.0.1:$port/devtools/browser/x'}));
-            await req.response.close();
-            continue;
-          }
-          final ws = await WebSocketTransformer.upgrade(req);
-          ws.listen((data) {
-            final m = jsonDecode(data as String) as Map<String, dynamic>;
-            calls.add(m);
-            Map<String, dynamic> result = {};
-            switch (m['method']) {
-              case 'Target.getTargets':
-                result = {
-                  'targetInfos': [
-                    {'type': 'page', 'targetId': 'other', 'url': 'https://other.com/'},
-                    {'type': 'page', 'targetId': 'mine', 'url': 'https://shop.example.com/cart'},
-                    {'type': 'page', 'targetId': 'dev', 'url': 'devtools://devtools/x'},
-                  ],
-                };
-              case 'Target.attachToTarget':
-                result = {'sessionId': 'S1'};
-              case 'Network.getCookies':
-                result = {
-                  'cookies': [
-                    {'name': 'sid', 'domain': 'shop.example.com', 'path': '/'},
-                    {'name': 'pref', 'domain': '.example.com', 'path': '/'},
-                  ],
-                };
-            }
-            ws.add(jsonEncode({'id': m['id'], 'result': result}));
-          });
-        }
-      }());
+    test('refuses a closed connection', () async {
+      cdp.open = false;
+      expect(await SiteData.clearForOrigin(transport: cdp, origin: 'https://a.com'), isFalse);
+      expect(cdp.calls, isEmpty);
+    });
 
-      final ok = await SiteData.clearForOrigin(port: port, origin: 'https://shop.example.com/cart?x=1');
+    test('clears storage and every cookie of the site on the tab itself', () async {
+      final ok = await SiteData.clearForOrigin(
+        transport: cdp,
+        origin: 'https://shop.example.com/cart?x=1',
+      );
       expect(ok, isTrue);
 
-      final attach = calls.firstWhere((c) => c['method'] == 'Target.attachToTarget');
-      expect((attach['params'] as Map)['targetId'], 'mine'); // the site's own tab
-      final clear = calls.firstWhere((c) => c['method'] == 'Storage.clearDataForOrigin');
-      expect(clear['sessionId'], 'S1');
-      expect((clear['params'] as Map)['origin'], 'https://shop.example.com');
-      expect((clear['params'] as Map)['storageTypes'], 'all');
-      final deleted = calls.where((c) => c['method'] == 'Network.deleteCookies').toList();
-      expect(deleted.map((c) => (c['params'] as Map)['name']), ['sid', 'pref']);
-      expect(calls.last['method'], 'Target.detachFromTarget');
+      final clear = cdp.of('Storage.clearDataForOrigin').single;
+      expect(clear.params, {'origin': 'https://shop.example.com', 'storageTypes': 'all'});
+      expect(clear.session, isNull, reason: 'page-level call, no child session');
+
+      final lookup = cdp.of('Network.getCookies').single;
+      expect(lookup.params, {
+        'urls': ['https://shop.example.com'],
+      });
+
+      expect(cdp.of('Network.deleteCookies').map((c) => c.params), [
+        {'name': 'sid', 'domain': 'shop.example.com', 'path': '/'},
+        {'name': 'pref', 'domain': '.example.com', 'path': '/cart'},
+        {'name': 'bare', 'domain': 'shop.example.com', 'path': '/'},
+      ]);
     });
 
-    test('reports failure when the engine returns an error', () async {
-      final server = await HttpServer.bind('127.0.0.1', 0);
-      addTearDown(() => server.close(force: true));
-      final port = server.port;
-      unawaited(() async {
-        await for (final req in server) {
-          if (req.uri.path == '/json/version') {
-            req.response
-              ..headers.contentType = ContentType.json
-              ..write(jsonEncode({'webSocketDebuggerUrl': 'ws://127.0.0.1:$port/b'}));
-            await req.response.close();
-            continue;
-          }
-          final ws = await WebSocketTransformer.upgrade(req);
-          ws.listen((data) {
-            final m = jsonDecode(data as String) as Map<String, dynamic>;
-            switch (m['method']) {
-              case 'Target.getTargets':
-                ws.add(jsonEncode({
-                  'id': m['id'],
-                  'result': {
-                    'targetInfos': [
-                      {'type': 'page', 'targetId': 't', 'url': 'https://a.com/'},
-                    ],
-                  },
-                }));
-              case 'Target.attachToTarget':
-                ws.add(jsonEncode({'id': m['id'], 'result': {'sessionId': 'S'}}));
-              default:
-                ws.add(jsonEncode({'id': m['id'], 'error': {'code': -32000, 'message': 'nope'}}));
-            }
-          });
-        }
-      }());
-      expect(await SiteData.clearForOrigin(port: port, origin: 'https://a.com'), isFalse);
+    test('only sends what the native bridge allows', () async {
+      await SiteData.clearForOrigin(transport: cdp, origin: 'https://shop.example.com');
+      const allowed = {
+        'Storage.clearDataForOrigin',
+        'Network.getCookies',
+        'Network.deleteCookies',
+      };
+      expect(cdp.calls.map((c) => c.method).toSet().difference(allowed), isEmpty);
+    });
+
+    test('leaves the connection open for its owner', () async {
+      await SiteData.clearForOrigin(transport: cdp, origin: 'https://a.com');
+      expect(cdp.isOpen, isTrue);
+    });
+
+    test('reports failure when the engine refuses to clear storage', () async {
+      cdp.failures.add('Storage.clearDataForOrigin');
+      expect(await SiteData.clearForOrigin(transport: cdp, origin: 'https://a.com'), isFalse);
+      expect(cdp.of('Network.deleteCookies'), isEmpty);
+    });
+
+    test('reports failure when a cookie cannot be deleted, but tries the rest', () async {
+      cdp.failures.add('Network.deleteCookies');
+      expect(await SiteData.clearForOrigin(transport: cdp, origin: 'https://shop.example.com'), isFalse);
+      expect(cdp.of('Network.deleteCookies'), hasLength(3));
+    });
+
+    test('reports failure when the cookie list cannot be read', () async {
+      cdp.failures.add('Network.getCookies');
+      expect(await SiteData.clearForOrigin(transport: cdp, origin: 'https://a.com'), isFalse);
+    });
+
+    test('a page that never answers times out as a failure', () async {
+      cdp.hangs.add('Storage.clearDataForOrigin');
+      final ok = await SiteData.clearForOrigin(
+        transport: cdp,
+        origin: 'https://a.com',
+        timeout: const Duration(milliseconds: 50),
+      );
+      expect(ok, isFalse);
     });
   });
 }

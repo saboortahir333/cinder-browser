@@ -81,10 +81,20 @@ class RequestPolicy {
   /// Hosts the browser itself serves: never filtered.
   static bool _isInternal(String host) => host.endsWith('.cinder.local');
 
+  /// Resource type handed to the matcher for a frame (iframe) document, which
+  /// CDP reports as plain `Document` just like the page itself.
+  static const String subdocumentType = 'SubDocument';
+
+  /// [subframe] is true for a `Document` request that loads a frame inside the
+  /// page (an ad or embed iframe), not the page the user asked for. Such a
+  /// request is judged like any other sub-resource, against the top-level
+  /// page in [documentUrl]; only the top-level document is exempt from
+  /// tracker blocking.
   RequestDecision decide({
     required String url,
     required String documentUrl,
     required String resourceType,
+    bool subframe = false,
   }) {
     final u = Uri.tryParse(url);
     if (u == null || u.host.isEmpty) return const AllowRequest();
@@ -93,8 +103,9 @@ class RequestPolicy {
     final host = u.host.toLowerCase();
     if (_isInternal(host)) return const AllowRequest();
     final isDoc = resourceType.toLowerCase() == 'document';
+    final topLevel = isDoc && !subframe;
     final docHost = Uri.tryParse(documentUrl)?.host.toLowerCase() ?? '';
-    final shieldsDown = shieldsOff.contains(isDoc ? host : docHost);
+    final shieldsDown = shieldsOff.contains(topLevel ? host : docHost);
 
     if (isDoc && blockMalware && !shieldsDown && _isMalware(host)) {
       return WarnRequest('malware', host);
@@ -111,10 +122,12 @@ class RequestPolicy {
     }
 
     // Only sub-resources are blocked: the page the user asked for always
-    // loads, which keeps sign-in flows and ordinary sites working.
-    if (!isDoc && blockTrackers && !shieldsDown && !isLocalHost(host)) {
+    // loads, which keeps sign-in flows and ordinary sites working. Frames
+    // inside the page are sub-resources too.
+    if (!topLevel && blockTrackers && !shieldsDown && !isLocalHost(host)) {
       final m = _matcher;
-      if (m != null && m(url, documentUrl, resourceType)) {
+      final type = isDoc ? subdocumentType : resourceType;
+      if (m != null && m(url, documentUrl, type)) {
         return const BlockRequest('tracker');
       }
     }

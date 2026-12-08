@@ -1,12 +1,12 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
+
+import 'package:saboor_browser/rendering/cdp_connection.dart';
 
 /// Deletes the cookies and stored data (local storage, IndexedDB, caches,
-/// service workers) of one site, through the engine's own loopback DevTools
-/// port (the same one the request filter uses). WebView2 offers no per-site
-/// clearing through the Flutter plugin, so this is how "Clear cookies and site
-/// data" in the site panel works.
+/// service workers) of one site, through the tab's own in-process DevTools
+/// connection. WebView2 offers no per-site clearing through the Flutter
+/// plugin, so this is how "Clear cookies and site data" in the site panel
+/// works. Nothing listens on the network for it.
 class SiteData {
   const SiteData._();
 
@@ -20,128 +20,63 @@ class SiteData {
     return '${u.scheme}://${u.host.toLowerCase()}$port';
   }
 
-  /// Returns true when the engine accepted the request.
+  /// Clears [origin] through [transport] (any open tab can clear any origin's
+  /// storage; the caller normally passes the tab that is showing the site).
+  /// The connection stays open for its owner.
+  ///
+  /// Returns true only when the engine accepted every step, including each
+  /// cookie deletion, so "cleared" is never reported while something survived.
   static Future<bool> clearForOrigin({
-    required int port,
+    required CdpTransport transport,
     required String origin,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     final o = normalizeOrigin(origin);
-    if (o == null || port <= 0) return false;
+    if (o == null || !transport.isOpen) return false;
+    var timedOut = false;
     try {
-      return await _run(port, o).timeout(timeout, onTimeout: () => false);
+      return await _run(transport, o, () => timedOut).timeout(
+        timeout,
+        onTimeout: () {
+          timedOut = true; // stop issuing further calls from the abandoned run
+          return false;
+        },
+      );
     } catch (_) {
       return false;
     }
   }
 
-  static Future<bool> _run(int port, String origin) async {
-    final http = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-    WebSocket? ws;
-    try {
-      final req = await http.getUrl(Uri.parse('http://127.0.0.1:$port/json/version'));
-      final res = await req.close();
-      final body = await res.transform(utf8.decoder).join();
-      final wsUrl = (jsonDecode(body) as Map)['webSocketDebuggerUrl'];
-      if (wsUrl is! String) return false;
-      final u = Uri.parse(wsUrl);
-      // Only ever our own loopback endpoint.
-      if (u.host != '127.0.0.1' && u.host != 'localhost') return false;
+  static Future<bool> _run(
+    CdpTransport cdp,
+    String origin,
+    bool Function() abandoned,
+  ) async {
+    await cdp.send('Storage.clearDataForOrigin', {
+      'origin': origin,
+      'storageTypes': 'all',
+    });
 
-      ws = await WebSocket.connect(wsUrl);
-      final conn = _Conn(ws);
-
-      final targets = await conn.send('Target.getTargets');
-      final pages = <Map>[
-        for (final t in (targets['targetInfos'] as List? ?? const []))
-          if (t is Map && t['type'] == 'page' && !'${t['url']}'.startsWith('devtools://')) t,
-      ];
-      if (pages.isEmpty) return false;
-      // Any page can clear any origin's storage; prefer the site's own tab.
-      final page = pages.firstWhere(
-        (t) => normalizeOrigin('${t['url']}') == origin,
-        orElse: () => pages.first,
-      );
-      final attached = await conn.send('Target.attachToTarget', {
-        'targetId': page['targetId'],
-        'flatten': true,
-      });
-      final session = attached['sessionId'];
-      if (session is! String) return false;
-
-      final cleared = await conn.send('Storage.clearDataForOrigin', {
-        'origin': origin,
-        'storageTypes': 'all',
-      }, session);
-      if (cleared.containsKey('error')) return false;
-
-      // Cookies explicitly, so none that apply to this address survive.
-      final cookies = await conn.send('Network.getCookies', {
-        'urls': [origin],
-      }, session);
-      for (final c in (cookies['cookies'] as List? ?? const [])) {
-        if (c is Map && c['name'] is String && c['domain'] is String) {
-          await conn.send('Network.deleteCookies', {
+    // Cookies explicitly, so none that apply to this address survive.
+    if (abandoned()) return false;
+    final cookies = await cdp.send('Network.getCookies', {
+      'urls': [origin],
+    });
+    var allDeleted = true;
+    for (final c in (cookies['cookies'] as List? ?? const [])) {
+      if (abandoned()) return false;
+      if (c is Map && c['name'] is String && c['domain'] is String) {
+        try {
+          await cdp.send('Network.deleteCookies', {
             'name': c['name'],
             'domain': c['domain'],
             'path': c['path'] is String ? c['path'] : '/',
-          }, session);
+          });
+        } catch (_) {
+          allDeleted = false; // keep going: delete as many as possible
         }
       }
-      await conn.send('Target.detachFromTarget', {'sessionId': session});
-      return true;
-    } finally {
-      await ws?.close();
-      http.close(force: true);
     }
-  }
-}
-
-/// Minimal request/response wrapper over the DevTools socket.
-class _Conn {
-  _Conn(this._ws) {
-    _ws.listen((data) {
-      if (data is! String) return;
-      Map<String, dynamic> m;
-      try {
-        m = jsonDecode(data) as Map<String, dynamic>;
-      } catch (_) {
-        return;
-      }
-      final id = m['id'];
-      if (id is! int) return;
-      final c = _pending.remove(id);
-      if (c == null || c.isCompleted) return;
-      if (m['error'] != null) {
-        c.complete({'error': m['error']});
-      } else {
-        final r = m['result'];
-        c.complete(r is Map<String, dynamic> ? r : const {});
-      }
-    }, onDone: _failAll, onError: (_) => _failAll());
-  }
-
-  final WebSocket _ws;
-  int _next = 0;
-  final Map<int, Completer<Map<String, dynamic>>> _pending = {};
-
-  void _failAll() {
-    for (final c in _pending.values) {
-      if (!c.isCompleted) c.complete({'error': 'closed'});
-    }
-    _pending.clear();
-  }
-
-  Future<Map<String, dynamic>> send(String method, [Map<String, dynamic>? params, String? session]) {
-    final id = ++_next;
-    final c = Completer<Map<String, dynamic>>();
-    _pending[id] = c;
-    _ws.add(jsonEncode({
-      'id': id,
-      'method': method,
-      'params': ?params,
-      'sessionId': ?session,
-    }));
-    return c.future;
+    return allDeleted;
   }
 }

@@ -2,9 +2,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:saboor_browser/rendering/cdp_connection.dart';
 import 'package:saboor_browser/rendering/compat_mode.dart';
 import 'package:saboor_browser/rendering/compat_page_view.dart';
-import 'package:saboor_browser/rendering/compat_service.dart';
 
 import 'support/fake_cdp.dart';
 
@@ -13,22 +13,22 @@ const _png =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
 Widget _app(
-  CompatRenderService service, {
-  List<String>? marks,
+  Future<CdpTransport?> Function() transport, {
   List<bool>? engaged,
 }) => MaterialApp(
   home: Scaffold(
     body: CompatPageView(
-      service: service,
-      tabId: 'tab1',
-      url: 'https://x.test/',
-      mark: (m) async => marks?.add(m),
+      transport: transport,
       background: Colors.black,
       foreground: Colors.white,
       onEngaged: engaged?.add,
     ),
   ),
 );
+
+/// The tab's connection, as the shell hands it out.
+Future<CdpTransport?> Function() _always(FakeCdp fake) =>
+    () async => fake;
 
 /// Lets the fake's futures, the post-frame start and any timers run.
 Future<void> _settle(WidgetTester tester) async {
@@ -50,22 +50,20 @@ Future<void> _unmount(WidgetTester tester) async {
 
 void main() {
   group('CompatPageView', () {
-    testWidgets('marks the tab, finds it and streams frames into the view', (
+    testWidgets('streams frames from the tab itself into the view', (
       tester,
     ) async {
       _bigWindow(tester);
       final fake = FakeCdp();
-      final service = CompatRenderService(port: 1, connect: (_) async => fake);
-      final marks = <String>[];
       final engaged = <bool>[];
-      await tester.pumpWidget(_app(service, marks: marks, engaged: engaged));
+      await tester.pumpWidget(_app(_always(fake), engaged: engaged));
       expect(find.text('Starting compatibility view…'), findsOneWidget);
       await _settle(tester);
 
-      expect(marks, ['cinder-tab:tab1']);
       final start = fake.of('Page.startScreencast').single;
       expect(start.params!['maxWidth'], 1000);
       expect(start.params!['maxHeight'], 500);
+      expect(start.session, isNull, reason: 'the page itself, no child session');
       expect(engaged, [true]);
       expect(find.text('Getting the first frame…'), findsOneWidget);
 
@@ -74,7 +72,7 @@ void main() {
         'data': _png,
         'sessionId': 7,
         'metadata': {'deviceWidth': 500, 'deviceHeight': 250},
-      }, session: fake.screencastSession);
+      });
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 300)),
       );
@@ -84,10 +82,41 @@ void main() {
 
       await _unmount(tester);
       expect(engaged, [true, false]);
-      expect(
-        fake.calls.map((c) => c.method).toList(),
-        contains('Page.stopScreencast'),
+      expect(fake.of('Page.stopScreencast'), hasLength(1));
+    });
+
+    testWidgets('never looks tabs up or runs script in the page', (tester) async {
+      _bigWindow(tester);
+      final fake = FakeCdp();
+      await tester.pumpWidget(_app(_always(fake)));
+      await _settle(tester);
+      await _unmount(tester);
+      const used = {
+        'Page.startScreencast',
+        'Page.getLayoutMetrics',
+        'Page.stopScreencast',
+      };
+      expect(fake.calls.map((c) => c.method).toSet().difference(used), isEmpty);
+    });
+
+    testWidgets('a frame from some other session is not drawn or acknowledged', (
+      tester,
+    ) async {
+      _bigWindow(tester);
+      final fake = FakeCdp();
+      await tester.pumpWidget(_app(_always(fake)));
+      await _settle(tester);
+      fake.emit('Page.screencastFrame', {
+        'data': _png,
+        'sessionId': 9,
+      }, session: 'child');
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 200)),
       );
+      await tester.pump();
+      expect(find.byType(RawImage), findsNothing);
+      expect(fake.of('Page.screencastFrameAck'), isEmpty);
+      await _unmount(tester);
     });
 
     testWidgets('a click lands at the right page position (page zoom)', (
@@ -95,8 +124,7 @@ void main() {
     ) async {
       _bigWindow(tester);
       final fake = FakeCdp();
-      final service = CompatRenderService(port: 1, connect: (_) async => fake);
-      await tester.pumpWidget(_app(service));
+      await tester.pumpWidget(_app(_always(fake)));
       await _settle(tester);
 
       // The page's CSS viewport is 500x250 but the view is 1000x500 logical
@@ -111,7 +139,7 @@ void main() {
       expect(press.params!['y'], closeTo(50, 0.01));
       expect(press.params!['button'], 'left');
       expect(press.params!['clickCount'], 1);
-      expect(press.session, fake.screencastSession);
+      expect(press.session, isNull);
       expect(
         fake
             .of('Input.dispatchMouseEvent')
@@ -126,8 +154,7 @@ void main() {
     ) async {
       _bigWindow(tester);
       final fake = FakeCdp();
-      final service = CompatRenderService(port: 1, connect: (_) async => fake);
-      await tester.pumpWidget(_app(service));
+      await tester.pumpWidget(_app(_always(fake)));
       await _settle(tester);
 
       final mouse = TestPointer(1, PointerDeviceKind.mouse);
@@ -159,8 +186,7 @@ void main() {
         ),
       );
       final fake = FakeCdp();
-      final service = CompatRenderService(port: 1, connect: (_) async => fake);
-      await tester.pumpWidget(_app(service));
+      await tester.pumpWidget(_app(_always(fake)));
       await _settle(tester);
 
       await tester.tapAt(const Offset(200, 100)); // focuses the view
@@ -190,56 +216,54 @@ void main() {
       await _unmount(tester);
     });
 
-    testWidgets('says so, and can retry, when the tab cannot be found', (
+    testWidgets('says so, and can retry, when the engine refuses the stream', (
       tester,
     ) async {
       _bigWindow(tester);
-      final fake = FakeCdp()..hasTarget = false;
-      final service = CompatRenderService(port: 1, connect: (_) async => fake);
-      await tester.pumpWidget(_app(service));
+      final fake = FakeCdp()..failures.add('Page.startScreencast');
+      await tester.pumpWidget(_app(_always(fake)));
       await _settle(tester);
 
       expect(
         find.textContaining("Compatibility view couldn't start"),
         findsOneWidget,
       );
-      expect(find.textContaining('Could not find this tab'), findsOneWidget);
-      expect(fake.of('Page.startScreencast'), isEmpty);
 
-      fake.hasTarget = true;
+      fake.failures.clear();
       await tester.tap(find.text('Try again'));
       await _settle(tester);
-      expect(fake.of('Page.startScreencast'), hasLength(1));
+      expect(fake.of('Page.startScreencast'), hasLength(2)); // refused, then ok
       expect(find.text('Getting the first frame…'), findsOneWidget);
       await _unmount(tester);
     });
 
-    testWidgets('says so when the browser engine cannot be reached', (
-      tester,
-    ) async {
+    testWidgets('says so when the tab has no engine connection', (tester) async {
       _bigWindow(tester);
-      final service = CompatRenderService(port: 1, connect: (_) async => null);
-      await tester.pumpWidget(_app(service));
+      await tester.pumpWidget(_app(() async => null));
       await _settle(tester);
       expect(find.textContaining('Could not reach'), findsOneWidget);
       await _unmount(tester);
     });
 
-    testWidgets('re-attaches when the engine target goes away', (tester) async {
+    testWidgets('re-attaches over a fresh connection when the old one is lost', (
+      tester,
+    ) async {
       _bigWindow(tester);
-      final fake = FakeCdp();
-      final service = CompatRenderService(port: 1, connect: (_) async => fake);
-      await tester.pumpWidget(_app(service));
+      final first = FakeCdp();
+      final second = FakeCdp();
+      final queue = [first, second];
+      var asked = 0;
+      await tester.pumpWidget(
+        _app(() async => queue[asked < queue.length ? asked++ : 1]),
+      );
       await _settle(tester);
-      expect(fake.of('Page.startScreencast'), hasLength(1));
+      expect(first.of('Page.startScreencast'), hasLength(1));
 
-      fake.emit('Target.detachedFromTarget', {
-        'sessionId': fake.screencastSession,
-      });
+      await first.close(); // the webview went away or was re-created
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 600));
       await _settle(tester);
-      expect(fake.of('Page.startScreencast'), hasLength(2));
+      expect(second.of('Page.startScreencast'), hasLength(1));
       await _unmount(tester);
     });
   });
@@ -268,7 +292,7 @@ void main() {
       expect(decide(CompatPreference.off, remote: true, soft: true), isFalse);
     });
 
-    test('without a DevTools port it can never be used', () {
+    test('without a way to reach the engine it can never be used', () {
       expect(decide(CompatPreference.on, attach: false), isFalse);
       expect(
         decide(CompatPreference.auto, remote: true, attach: false),
@@ -296,44 +320,6 @@ void main() {
       // True inside Remote Desktop, false on a local console; either way it
       // must answer without throwing.
       expect(isRemoteSession(), isA<bool>());
-    });
-  });
-
-  group('CompatRenderService', () {
-    test('reuses a live target and re-finds a dead one', () async {
-      final fake = FakeCdp();
-      final service = CompatRenderService(port: 1, connect: (_) async => fake);
-      var marks = 0;
-      Future<void> mark(String _) async => marks++;
-
-      expect(await service.targetFor(tabId: 'tab1', url: '', mark: mark), 'T1');
-      expect(marks, 1);
-      // Cached and still alive: no second scan.
-      expect(await service.targetFor(tabId: 'tab1', url: '', mark: mark), 'T1');
-      expect(marks, 1);
-
-      // The target vanished: it is searched for again.
-      fake.hasTarget = false;
-      expect(
-        await service.targetFor(tabId: 'tab1', url: '', mark: mark),
-        isNull,
-      );
-      expect(marks, 2);
-    });
-
-    test('a failed connection does not wedge later attempts', () async {
-      var attempts = 0;
-      final fake = FakeCdp();
-      final service = CompatRenderService(
-        port: 1,
-        connect: (_) async {
-          attempts++;
-          if (attempts == 1) throw StateError('engine not ready');
-          return fake;
-        },
-      );
-      expect(await service.transport(), isNull);
-      expect(await service.transport(), same(fake));
     });
   });
 }

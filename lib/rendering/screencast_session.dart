@@ -6,6 +6,10 @@ import 'package:flutter/foundation.dart';
 
 import 'package:saboor_browser/rendering/cdp_connection.dart';
 
+/// The DevTools events a screencast needs. The tab's transport subscribes to
+/// them when it attaches (the native bridge's allow-list permits exactly this).
+const List<String> kScreencastEvents = ['Page.screencastFrame'];
+
 /// Draws one page from the browser engine's own screen frames instead of from
 /// `Windows.Graphics.Capture`.
 ///
@@ -16,27 +20,29 @@ import 'package:saboor_browser/rendering/cdp_connection.dart';
 /// rendered frames over DevTools (`Page.startScreencast`), so this session
 /// shows those and sends mouse / keyboard input back the same way.
 ///
+/// It runs over the tab's own in-process connection, which is a connection to
+/// that page alone: no target lookup, no session, nothing to find. If that
+/// connection closes (the webview went away) the session reports [lost].
+///
 /// If the engine pushes no screencast frame at all, it falls back to polling
 /// `Page.captureScreenshot`, which works wherever the page can be rendered.
 class ScreencastSession extends ChangeNotifier {
   ScreencastSession(
-    this._t,
-    this.targetId, {
+    this._t, {
     this.quality = 72,
     this.firstFrameTimeout = const Duration(seconds: 2),
     this.pollInterval = const Duration(milliseconds: 90),
   });
 
   final CdpTransport _t;
-  final String targetId;
   final int quality;
   final Duration firstFrameTimeout;
   final Duration pollInterval;
 
-  String? _session;
   StreamSubscription<CdpEvent>? _sub;
   Timer? _firstFrameTimer;
   Timer? _metricsTimer;
+  bool _started = false;
   bool _stopped = false;
   bool _polling = false;
   bool _decoding = false;
@@ -57,26 +63,20 @@ class ScreencastSession extends ChangeNotifier {
   int get framesReceived => _frames;
   String? get error => _error;
 
-  /// True when the target went away (tab closed, renderer crashed).
+  /// True when the connection went away (tab closed, webview re-created).
   bool get lost => _lost;
   bool get isPolling => _polling;
   ui.Size get cssSize => _cssSize;
 
-  /// Attaches to the target and starts streaming frames, sized for a view of
-  /// [maxWidth] x [maxHeight] device pixels.
+  /// Starts streaming frames, sized for a view of [maxWidth] x [maxHeight]
+  /// device pixels.
   Future<void> start({required int maxWidth, required int maxHeight}) async {
     _maxWidth = maxWidth;
     _maxHeight = maxHeight;
     try {
-      final a = await _t.send('Target.attachToTarget', {
-        'targetId': targetId,
-        'flatten': true,
-      });
-      final session = a['sessionId'] as String?;
-      if (session == null) throw StateError('no session for target');
-      _session = session;
       _sub = _t.events.listen(_onEvent, onDone: _onClosed);
       await _startScreencast();
+      _started = true;
       await _refreshMetrics();
       _metricsTimer = Timer.periodic(
         const Duration(milliseconds: 1500),
@@ -98,52 +98,45 @@ class ScreencastSession extends ChangeNotifier {
       'maxWidth': _maxWidth,
       'maxHeight': _maxHeight,
       'everyNthFrame': 1,
-    }, _session);
+    });
   }
 
   /// The view changed size: ask for frames at the new size.
   Future<void> resize({required int maxWidth, required int maxHeight}) async {
-    if (_stopped || _session == null) return;
+    if (_stopped || !_started) return;
     if (maxWidth == _maxWidth && maxHeight == _maxHeight) return;
     _maxWidth = maxWidth;
     _maxHeight = maxHeight;
     if (_polling) return; // screenshots are taken at the live view size
     try {
-      await _t.send('Page.stopScreencast', null, _session);
+      await _t.send('Page.stopScreencast');
       await _startScreencast();
     } catch (_) {}
   }
 
   void _onEvent(CdpEvent e) {
     if (_stopped) return;
-    if (e.method == 'Target.detachedFromTarget' &&
-        e.params['sessionId'] == _session) {
-      _lost = true;
-      notifyListeners();
-      return;
+    // Only the page's own frames: a child session's events are not ours.
+    if (e.sessionId != null || e.method != 'Page.screencastFrame') return;
+    final data = e.params['data'];
+    final ackId = e.params['sessionId'];
+    if (ackId is int) {
+      // Always acknowledge, even when a frame is dropped, or the engine
+      // stops sending.
+      unawaited(
+        _t
+            .send('Page.screencastFrameAck', {'sessionId': ackId})
+            .then((_) {}, onError: (_) {}),
+      );
     }
-    if (e.sessionId != _session) return;
-    if (e.method == 'Page.screencastFrame') {
-      final data = e.params['data'];
-      final ackId = e.params['sessionId'];
-      if (ackId is int) {
-        // Always acknowledge, even when a frame is dropped, or the engine
-        // stops sending.
-        unawaited(
-          _t
-              .send('Page.screencastFrameAck', {'sessionId': ackId}, _session)
-              .then((_) {}, onError: (_) {}),
-        );
+    if (data is String) {
+      final meta = e.params['metadata'];
+      if (meta is Map && _cssSize == ui.Size.zero) {
+        final w = (meta['deviceWidth'] as num?)?.toDouble() ?? 0;
+        final h = (meta['deviceHeight'] as num?)?.toDouble() ?? 0;
+        if (w > 0 && h > 0) _cssSize = ui.Size(w, h);
       }
-      if (data is String) {
-        final meta = e.params['metadata'];
-        if (meta is Map && _cssSize == ui.Size.zero) {
-          final w = (meta['deviceWidth'] as num?)?.toDouble() ?? 0;
-          final h = (meta['deviceHeight'] as num?)?.toDouble() ?? 0;
-          if (w > 0 && h > 0) _cssSize = ui.Size(w, h);
-        }
-        _ingest(base64Decode(data));
-      }
+      _ingest(base64Decode(data));
     }
   }
 
@@ -195,9 +188,9 @@ class ScreencastSession extends ChangeNotifier {
   }
 
   Future<void> _refreshMetrics() async {
-    if (_stopped || _session == null) return;
+    if (_stopped || !_started) return;
     try {
-      final m = await _t.send('Page.getLayoutMetrics', null, _session);
+      final m = await _t.send('Page.getLayoutMetrics');
       final v = m['cssVisualViewport'] ?? m['visualViewport'];
       if (v is Map) {
         final w = (v['clientWidth'] as num?)?.toDouble() ?? 0;
@@ -221,7 +214,7 @@ class ScreencastSession extends ChangeNotifier {
           'format': 'jpeg',
           'quality': quality,
           'fromSurface': true,
-        }, _session);
+        });
         final data = r['data'];
         if (data is String) _ingest(base64Decode(data));
       } catch (e) {
@@ -238,10 +231,9 @@ class ScreencastSession extends ChangeNotifier {
   // --- input -------------------------------------------------------------
 
   Future<void> _input(String method, Map<String, dynamic> params) async {
-    final s = _session;
-    if (s == null || _stopped) return;
+    if (!_started || _stopped) return;
     try {
-      await _t.send(method, params, s);
+      await _t.send(method, params);
     } catch (_) {}
   }
 
@@ -293,13 +285,9 @@ class ScreencastSession extends ChangeNotifier {
     // Events are already ignored once _stopped is set, so there is no need to
     // wait for the subscription to finish cancelling before shutting down.
     unawaited(_sub?.cancel());
-    final s = _session;
-    if (s != null && _t.isOpen) {
+    if (_started && _t.isOpen) {
       try {
-        await _t.send('Page.stopScreencast', null, s);
-      } catch (_) {}
-      try {
-        await _t.send('Target.detachFromTarget', {'sessionId': s});
+        await _t.send('Page.stopScreencast');
       } catch (_) {}
     }
     _image?.dispose();

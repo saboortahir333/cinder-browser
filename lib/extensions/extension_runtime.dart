@@ -104,7 +104,12 @@ class ExtensionPopupSession implements BridgeHost {
     required this.onClose,
     required this.activeTabInfo,
     this.relativePath,
+    this.protect,
   });
+
+  /// Called once the popup's webview exists and before it loads anything, so
+  /// the shell can put the request shield on it like on any other page.
+  final Future<void> Function(WebviewController controller)? protect;
 
   final InstalledExtension ext;
   final void Function(String url) onOpenTab;
@@ -129,6 +134,10 @@ class ExtensionPopupSession implements BridgeHost {
     );
     final host = extensionHost(ext.id);
     await controller.initialize();
+    // Before anything is loaded; a failure to protect must not stop the popup.
+    try {
+      await protect?.call(controller);
+    } catch (_) {}
     await controller.setDefaultContextMenusEnabled(false);
     await controller.setPopupWindowPolicy(WebviewPopupWindowPolicy.deny);
     await controller.addVirtualHostNameMapping(

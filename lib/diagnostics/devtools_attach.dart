@@ -1,4 +1,4 @@
-import 'package:saboor_browser/rendering/compat_service.dart';
+import 'package:saboor_browser/rendering/cdp_connection.dart';
 
 /// What the docked DevTools panel should do for a tab.
 sealed class DevToolsAttach {
@@ -28,20 +28,33 @@ const String kDevToolsNeedsPageMessage =
     'DevTools inspects web pages. Open a page in this tab and it will '
     'connect automatically.';
 
+/// Said when DevTools is asked for but Cinder was started without the opt-in.
+const String kDevToolsOffMessage =
+    'DevTools is off. Start Cinder with --cinder-devtools to turn it on; '
+    'that opens a debugging port on this PC.';
+
+/// Shown on screen for as long as the debugging port is open.
+const String kDevToolsPortNotice =
+    'Developer mode: a DevTools debugging port is open on this PC, so any '
+    'program on it can control this browser. Restart Cinder without '
+    '--cinder-devtools to close it.';
+
 final RegExp _safeTargetId = RegExp(r'^[A-Za-z0-9\-_]+$');
 
 /// Works out how to attach DevTools to one tab.
 ///
-/// The tab is located in the engine with the same marker lookup the
-/// compatibility renderer uses, not by comparing URLs: the address Cinder
-/// shows and the one the engine reports differ on trailing slashes, redirects
-/// and fragments, and several tabs can show the same address.
+/// The tab's own in-process connection is a connection to that page alone, so
+/// the page is simply asked which engine target it is (`Target.getTargetInfo`
+/// without an id): no URL matching (the address Cinder shows and the one the
+/// engine reports differ on trailing slashes, redirects and fragments, and
+/// several tabs can show the same address) and no script run in the page.
+///
+/// Only the opt-in docked panel uses the result: it needs the engine's
+/// loopback DevTools port, which the app otherwise does not open.
 Future<DevToolsAttach> resolveDevToolsAttach({
-  required CompatRenderService engine,
+  required Future<CdpTransport?> Function() transport,
   required int port,
-  required String tabId,
   required String tabUrl,
-  required Future<void> Function(String marker) mark,
 }) async {
   if (port <= 0) {
     return const DevToolsFailed('DevTools is not available in this window.');
@@ -49,9 +62,15 @@ Future<DevToolsAttach> resolveDevToolsAttach({
   if (tabUrl.isEmpty || tabUrl == 'about:blank') {
     return const DevToolsNeedsPage(kDevToolsNeedsPageMessage);
   }
-  final String? target;
+  String? target;
   try {
-    target = await engine.targetFor(tabId: tabId, url: tabUrl, mark: mark);
+    final t = await transport();
+    if (t == null) {
+      return const DevToolsFailed('Could not reach the browser engine.');
+    }
+    final info = (await t.send('Target.getTargetInfo'))['targetInfo'];
+    final id = info is Map ? info['targetId'] : null;
+    target = id is String && id.isNotEmpty ? id : null;
   } catch (e) {
     return DevToolsFailed('Could not reach the browser engine: $e');
   }

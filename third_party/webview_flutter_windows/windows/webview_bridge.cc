@@ -117,6 +117,8 @@ constexpr auto kMethodSetUserAgent = "setUserAgent";
 constexpr auto kMethodSetBackgroundColor = "setBackgroundColor";
 constexpr auto kMethodSetZoomFactor = "setZoomFactor";
 constexpr auto kMethodOpenDevTools = "openDevTools";
+constexpr auto kMethodCdpSend = "cdpSend";
+constexpr auto kMethodCdpSubscribe = "cdpSubscribe";
 constexpr auto kMethodSuspend = "suspend";
 constexpr auto kMethodResume = "resume";
 constexpr auto kMethodSetVirtualHostNameMapping = "setVirtualHostNameMapping";
@@ -406,6 +408,29 @@ void WebviewBridge::RegisterEventHandlers() {
         flutter::EncodableMap{{flutter::EncodableValue(kEventType),
                                flutter::EncodableValue("focus")},
                               {flutter::EncodableValue(kEventValue), focused}});
+    EmitEvent(event);
+  });
+
+  // DevTools events the host subscribed to with cdpSubscribe. The parameters
+  // stay JSON text; Dart decodes them.
+  webview_->OnCdpEvent([this](const std::string& method,
+                              const std::string& params_json,
+                              const std::string& session_id) {
+    flutter::EncodableMap value{
+        {flutter::EncodableValue("method"), flutter::EncodableValue(method)},
+        {flutter::EncodableValue("params"),
+         flutter::EncodableValue(params_json)},
+    };
+    if (!session_id.empty()) {
+      value[flutter::EncodableValue("sessionId")] =
+          flutter::EncodableValue(session_id);
+    }
+    const auto event = flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue(kEventType),
+         flutter::EncodableValue("cdpEvent")},
+        {flutter::EncodableValue(kEventValue),
+         flutter::EncodableValue(std::move(value))},
+    });
     EmitEvent(event);
   });
 }
@@ -740,6 +765,71 @@ void WebviewBridge::HandleMethodCall(
                            "Setting the zoom factor failed.");
     }
     return result->Error(kErrorInvalidArgs);
+  }
+
+  // cdpSend: {"method": string, "params": string (JSON), "sessionId": string
+  // or null}. Replies with the result as JSON text. The method must be on the
+  // allow-list in util/cdp_policy.h; anything else is refused.
+  if (method_name.compare(kMethodCdpSend) == 0) {
+    const auto map =
+        std::get_if<flutter::EncodableMap>(method_call.arguments());
+    if (!map) {
+      return result->Error(kErrorInvalidArgs);
+    }
+    const auto method_it = map->find(flutter::EncodableValue("method"));
+    const auto params_it = map->find(flutter::EncodableValue("params"));
+    const auto session_it = map->find(flutter::EncodableValue("sessionId"));
+    if (method_it == map->end() || params_it == map->end()) {
+      return result->Error(kErrorInvalidArgs);
+    }
+    const auto cdp_method = std::get_if<std::string>(&method_it->second);
+    const auto cdp_params = std::get_if<std::string>(&params_it->second);
+    if (!cdp_method || !cdp_params) {
+      return result->Error(kErrorInvalidArgs);
+    }
+    std::string cdp_session;
+    if (session_it != map->end() &&
+        !std::holds_alternative<std::monostate>(session_it->second)) {
+      const auto session = std::get_if<std::string>(&session_it->second);
+      if (!session) {
+        return result->Error(kErrorInvalidArgs);
+      }
+      cdp_session = *session;
+    }
+
+    std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>
+        shared_result = std::move(result);
+    webview_->CallDevToolsProtocol(
+        *cdp_method, *cdp_params, cdp_session,
+        [shared_result](bool success, const std::string& json) {
+          if (success) {
+            shared_result->Success(flutter::EncodableValue(json));
+          } else {
+            shared_result->Error(kMethodFailed, json);
+          }
+        });
+    return;
+  }
+
+  // cdpSubscribe: [string event name, ...]. Every name must be allow-listed
+  // (util/cdp_policy.h); the call fails on the first one that is not.
+  if (method_name.compare(kMethodCdpSubscribe) == 0) {
+    const auto list =
+        std::get_if<flutter::EncodableList>(method_call.arguments());
+    if (!list) {
+      return result->Error(kErrorInvalidArgs);
+    }
+    for (const auto& item : *list) {
+      const auto name = std::get_if<std::string>(&item);
+      if (!name) {
+        return result->Error(kErrorInvalidArgs);
+      }
+      if (!webview_->SubscribeDevToolsProtocolEvent(*name)) {
+        return result->Error(kErrorNotSupported,
+                             "Subscribing to " + *name + " is not permitted.");
+      }
+    }
+    return result->Success();
   }
 
   // openDevTools
