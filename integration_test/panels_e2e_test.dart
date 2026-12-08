@@ -97,8 +97,11 @@ void main() {
       reason: 'tab shows the real icon',
     );
 
-    // Firefox-style site panel from the lock icon.
+    // Firefox-style site panel from the lock icon. The lock comes from the
+    // engine's own security report, so wait for it: if WebView2 never reports,
+    // this is where that shows ("Connection not confirmed").
     final lock = find.byTooltip('Connection secure · site information');
+    await until(tester, () => lock.evaluate().isNotEmpty, secs: 20, what: 'the engine to report a secure connection');
     expect(lock, findsOneWidget);
     await tester.tap(lock);
     await pumpFor(tester, const Duration(milliseconds: 600));

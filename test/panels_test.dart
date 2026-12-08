@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -6,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/security/connection_security.dart';
+import 'package:saboor_browser/security/cookie_summary.dart';
 import 'package:saboor_browser/security/site_permissions.dart';
 import 'package:saboor_browser/services/cloud_store.dart';
 import 'package:saboor_browser/ui/chrome/panels.dart';
@@ -256,8 +259,17 @@ void main() {
           isPrivate: true,
         ));
 
+    const secureView = ConnectionView(
+      kind: ConnectionKind.secure,
+      label: 'Connection secure',
+      summary: 'Detail text here.',
+    );
+
     Widget host({
-      SiteConnection connection = SiteConnection.secure,
+      ConnectionView view = secureView,
+      CertificateSecurityState? certificate,
+      VoidCallback? onViewCertificate,
+      Future<CookieSummary?>? cookies,
       bool shields = true,
       int blocked = 0,
       bool trackersOn = true,
@@ -273,8 +285,10 @@ void main() {
               child: SiteInfoPanel(
                 palette: _p,
                 origin: 'https://example.com',
-                connection: connection,
-                connectionDetail: 'Detail text here.',
+                view: view,
+                certificate: certificate,
+                onViewCertificate: onViewCertificate,
+                cookies: cookies,
                 shieldsOn: shields,
                 onShieldsChanged: onShields ?? (_) {},
                 blockedCount: blocked,
@@ -313,9 +327,137 @@ void main() {
     });
 
     testWidgets('http site is flagged as not secure', (tester) async {
-      await tester.pumpWidget(host(connection: SiteConnection.insecure));
+      await tester.pumpWidget(host(view: connectionView(url: 'http://example.com/', state: null, loading: false)));
       expect(find.text('Connection not secure'), findsOneWidget);
       expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+    });
+
+    testWidgets('a connection with a problem opens with its reasons showing', (tester) async {
+      final view = connectionView(
+        url: 'https://example.com/',
+        state: const VisibleSecurityState(
+          level: SecurityLevel.insecureBroken,
+          certificate: CertificateSecurityState(networkError: 'net::ERR_CERT_DATE_INVALID'),
+        ),
+        loading: false,
+      );
+      await tester.pumpWidget(host(view: view));
+      expect(find.text('Connection not secure'), findsOneWidget);
+      expect(find.text('The certificate has expired or is not valid yet.'), findsOneWidget);
+      expect(find.byIcon(Icons.gpp_bad_outlined), findsOneWidget);
+    });
+
+    testWidgets('a page the engine never reported on is "not confirmed", never "secure"', (tester) async {
+      final view = connectionView(url: 'https://example.com/', state: null, loading: false);
+      await tester.pumpWidget(host(view: view));
+      expect(find.text('Connection not confirmed'), findsOneWidget);
+      expect(find.text('Connection secure'), findsNothing);
+    });
+
+    testWidgets('TLS and certificate facts show, and View certificate calls back', (tester) async {
+      var opened = 0;
+      final cert = CertificateSecurityState(
+        protocol: 'TLS 1.3',
+        cipher: 'AES_128_GCM',
+        keyExchangeGroup: 'X25519',
+        subjectName: 'example.com',
+        issuer: 'Example CA',
+        validTo: DateTime.utc(2030, 1, 2),
+        chain: [Uint8List.fromList([1, 2, 3])],
+      );
+      await tester.pumpWidget(host(certificate: cert, onViewCertificate: () => opened++));
+      await tester.tap(find.text('Connection secure'));
+      await tester.pump();
+      expect(find.text('Example CA'), findsOneWidget);
+      expect(find.text('TLS 1.3'), findsOneWidget);
+      expect(find.text('X25519'), findsOneWidget);
+      expect(find.text('AES_128_GCM'), findsOneWidget);
+      await tester.tap(find.text('View certificate…'));
+      expect(opened, 1);
+    });
+
+    CookieSummary jar(int n) => CookieSummary(
+          total: n,
+          cookies: [
+            for (var i = 0; i < n && i < 3; i++)
+              CookieInfo(
+                name: 'cookie$i',
+                domain: '.example.com',
+                path: '/',
+                secure: i == 0,
+                httpOnly: false,
+                session: i != 1,
+                expires: i == 1 ? DateTime.utc(2031, 5, 6) : null,
+              ),
+          ],
+        );
+
+    testWidgets('cookies: no row without a read, "…" while reading, then the count', (tester) async {
+      await tester.pumpWidget(host());
+      expect(find.text('Cookies'), findsNothing);
+
+      final done = Completer<CookieSummary?>();
+      await tester.pumpWidget(host(cookies: done.future));
+      expect(find.text('Cookies'), findsOneWidget);
+      expect(find.text('…'), findsOneWidget);
+      done.complete(jar(3));
+      await tester.pump();
+      expect(find.text('3 in use'), findsOneWidget);
+    });
+
+    testWidgets('cookies: none, and unavailable, are said plainly', (tester) async {
+      await tester.pumpWidget(host(cookies: Future.value(const CookieSummary(cookies: [], total: 0))));
+      await tester.pump();
+      expect(find.text('None'), findsOneWidget);
+      await tester.pumpWidget(host(cookies: Future<CookieSummary?>.value(null)));
+      await tester.pump();
+      expect(find.text('Unavailable'), findsOneWidget);
+    });
+
+    testWidgets('cookies: the list shows names, who set them and when they end, and "and N more"', (tester) async {
+      await tester.pumpWidget(host(cookies: Future.value(jar(45))));
+      await tester.pump();
+      expect(find.text('45 in use'), findsOneWidget);
+      expect(find.text('cookie0'), findsNothing);
+      await tester.tap(find.text('Cookies'));
+      await tester.pump();
+      expect(find.text('cookie0'), findsOneWidget);
+      expect(find.text('.example.com · Session · Secure'), findsOneWidget);
+      expect(find.text('.example.com · Expires 2031-05-06'), findsOneWidget);
+      expect(find.text('and 15 more'), findsOneWidget);
+      expect(find.textContaining('never read or kept'), findsOneWidget);
+    });
+
+    testWidgets('a problem reported after the panel opened unfolds by itself', (tester) async {
+      final up = ValueNotifier<ConnectionView>(secureView);
+      await tester.pumpWidget(_app((_) => ValueListenableBuilder<ConnectionView>(
+            valueListenable: up,
+            builder: (_, v, _) => SingleChildScrollView(
+              child: SiteInfoPanel(
+                palette: _p,
+                origin: 'https://example.com',
+                view: v,
+                shieldsOn: true,
+                onShieldsChanged: (_) {},
+                blockedCount: 0,
+                trackersEnabled: true,
+                filterConnected: ValueNotifier<bool>(true),
+                store: store,
+                onClearData: () {},
+                onPrivacySettings: () {},
+                onAllPermissions: () {},
+              ),
+            ),
+          )));
+      expect(find.textContaining('Parts of this page'), findsNothing);
+      up.value = connectionView(
+        url: 'https://example.com/',
+        state: const VisibleSecurityState(level: SecurityLevel.neutral, issues: ['displayed-mixed-content']),
+        loading: false,
+      );
+      await tester.pump();
+      expect(find.text('Connection not fully secure'), findsOneWidget);
+      expect(find.textContaining('Parts of this page'), findsOneWidget);
     });
 
     testWidgets('the protection switch reports changes and updates the card', (tester) async {
@@ -370,7 +512,7 @@ void main() {
     });
 
     testWidgets('internal pages show no protection controls', (tester) async {
-      await tester.pumpWidget(host(connection: SiteConnection.internal));
+      await tester.pumpWidget(host(view: connectionView(url: 'cinder://newtab', state: null, loading: false)));
       expect(find.byType(Switch), findsNothing);
       expect(find.text('Cinder page'), findsOneWidget);
     });

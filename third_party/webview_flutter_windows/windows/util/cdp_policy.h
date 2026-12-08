@@ -55,6 +55,11 @@ constexpr std::string_view kAllowedCdpMethods[] = {
     // Docked DevTools: asked of the tab's own page (no id) for its target id.
     // Read-only; it reveals nothing the page's own session does not know.
     "Target.getTargetInfo",
+    // Site information panel: the page's own connection security (certificate,
+    // TLS version, mixed content). Read-only; enabling it makes the engine send
+    // the current state, and disable followed by enable asks for it again.
+    "Security.enable",
+    "Security.disable",
 };
 
 constexpr std::string_view kAllowedCdpEvents[] = {
@@ -62,6 +67,7 @@ constexpr std::string_view kAllowedCdpEvents[] = {
     "Target.attachedToTarget",
     "Target.detachedFromTarget",
     "Page.screencastFrame",
+    "Security.visibleSecurityStateChanged",
 };
 
 namespace internal {

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'package:saboor_browser/security/dpapi_secret_store.dart';
+import 'package:saboor_browser/security/stay_signed_in.dart';
 
 /// The only data Cinder writes to local disk for account features, and it is
 /// OS-protected (Windows DPAPI via `DpapiSecretStore`):
@@ -60,11 +61,16 @@ class MemorySecretStore implements SecretStore {
 class SecureSupabaseStorage extends LocalStorage {
   /// [profileId] keeps separate Cinder profiles signed in to separate
   /// accounts. It must already be validated (`[a-z0-9_-]{1,32}`).
-  SecureSupabaseStorage(this._store, {String profileId = 'default'})
-    : _key = 'cinder.supabase.session.$profileId';
+  SecureSupabaseStorage(
+    this._store, {
+    String profileId = 'default',
+    StaySignedIn? policy,
+  }) : _key = 'cinder.supabase.session.$profileId',
+       _policy = policy ?? StaySignedIn.instance;
 
   final SecretStore _store;
   final String _key;
+  final StaySignedIn _policy;
 
   @override
   Future<void> initialize() async {}
@@ -75,9 +81,13 @@ class SecureSupabaseStorage extends LocalStorage {
   @override
   Future<String?> accessToken() => _store.read(_key);
 
+  /// With "ask every launch" on nothing is written; the session then lives
+  /// only in the client's memory.
   @override
-  Future<void> persistSession(String persistSessionString) =>
-      _store.write(_key, persistSessionString);
+  Future<void> persistSession(String persistSessionString) async {
+    if (!_policy.mayPersist) return;
+    await _store.write(_key, persistSessionString);
+  }
 
   @override
   Future<void> removePersistedSession() => _store.delete(_key);
@@ -85,9 +95,11 @@ class SecureSupabaseStorage extends LocalStorage {
 
 /// Caches the unwrapped master key in the OS secret store, per user.
 class MasterKeyCache {
-  const MasterKeyCache(this._store);
+  MasterKeyCache(this._store, {StaySignedIn? policy})
+    : _policy = policy ?? StaySignedIn.instance;
 
   final SecretStore _store;
+  final StaySignedIn _policy;
 
   String _key(String userId) => 'cinder.vault.mk.$userId';
 
@@ -102,8 +114,11 @@ class MasterKeyCache {
     }
   }
 
-  Future<void> save(String userId, Uint8List masterKey) =>
-      _store.write(_key(userId), base64Encode(masterKey));
+  /// Does nothing with "ask every launch" on: the key stays in memory only.
+  Future<void> save(String userId, Uint8List masterKey) async {
+    if (!_policy.mayPersist) return;
+    await _store.write(_key(userId), base64Encode(masterKey));
+  }
 
   Future<void> clear(String userId) => _store.delete(_key(userId));
 }

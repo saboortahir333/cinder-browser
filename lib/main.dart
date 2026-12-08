@@ -11,6 +11,7 @@ import 'package:flutter/semantics.dart' show SemanticsService;
 import 'package:flutter/services.dart';
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
 import 'package:saboor_browser/ui/chrome/tab_chip.dart';
+import 'package:saboor_browser/ui/chrome/certificate_dialog.dart';
 import 'package:saboor_browser/ui/chrome/panels.dart';
 import 'package:saboor_browser/ui/chrome/fullscreen_ui.dart';
 import 'package:saboor_browser/ui/chrome/window_chrome.dart';
@@ -44,6 +45,8 @@ import 'package:saboor_browser/browser/search_engines.dart';
 import 'package:saboor_browser/browser/session_model.dart';
 import 'package:saboor_browser/browser/url_policy.dart';
 import 'package:saboor_browser/security/secure_storage.dart';
+import 'package:saboor_browser/security/stay_signed_in.dart';
+import 'package:saboor_browser/services/engine_data_policy.dart';
 import 'package:saboor_browser/services/account_service.dart';
 import 'package:saboor_browser/services/app_services.dart';
 import 'package:saboor_browser/services/bookmark_service.dart';
@@ -68,7 +71,10 @@ import 'package:saboor_browser/security/site_permissions.dart';
 import 'package:saboor_browser/ui/site_permissions_ui.dart';
 import 'package:saboor_browser/security/filter_lists.dart';
 import 'package:saboor_browser/rendering/screencast_session.dart' show kScreencastEvents;
+import 'package:saboor_browser/security/connection_security.dart';
+import 'package:saboor_browser/security/cookie_summary.dart';
 import 'package:saboor_browser/security/page_shield.dart' show kShieldEvents;
+import 'package:saboor_browser/security/tab_security.dart';
 import 'package:saboor_browser/security/request_filter.dart';
 import 'package:saboor_browser/security/protection_state.dart';
 import 'package:saboor_browser/security/request_policy.dart';
@@ -97,22 +103,36 @@ Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   AppServices.launch = LaunchOptions.parse(args);
   await RustLib.init();
+  final sessionStorage = AppServices.launch.isPrivate
+      ? null
+      : SecureSupabaseStorage(
+          const OsSecretStore(),
+          profileId: AppServices.launch.profileId,
+        );
   await Supabase.initialize(
     url: supabaseUrl,
     publishableKey: supabaseAnonKey,
     authOptions: FlutterAuthClientOptions(
       // The session (refresh token) lives in the OS secret store, never in a
       // plaintext preferences file. Private windows never persist a session.
-      localStorage: AppServices.launch.isPrivate
-          ? const EmptyLocalStorage()
-          : SecureSupabaseStorage(
-              const OsSecretStore(),
-              profileId: AppServices.launch.profileId,
-            ),
+      localStorage: sessionStorage ?? const EmptyLocalStorage(),
       // We never use web deep links for auth; ignore any that arrive.
       detectSessionInUri: false,
     ),
   );
+  if (sessionStorage != null) {
+    // "Ask every launch" deletes the stored session, and switching it off
+    // writes the current one again.
+    StaySignedIn.instance.addHooks(
+      wipe: sessionStorage.removePersistedSession,
+      rewrite: () async {
+        final session = Supabase.instance.client.auth.currentSession;
+        if (session != null) {
+          await sessionStorage.persistSession(jsonEncode(session.toJson()));
+        }
+      },
+    );
+  }
   await _configureEngineProfile();
   await AccountService.instance.restore();
   runApp(const SaboorBrowserApp());
@@ -120,6 +140,11 @@ Future<void> main(List<String> args) async {
 
 String? _privateProfileDir;
 RandomAccessFile? _privateProfileLock;
+
+/// `%LOCALAPPDATA%` and the engine's data folder for this (non-private) run;
+/// used only by "clear website logins when Cinder closes".
+String? _localAppData;
+String? _engineDataDir;
 
 /// Chooses where WebView2 keeps its cookies/cache. This is the only
 /// user-related data that must live on disk (the engine requires it):
@@ -141,6 +166,14 @@ Future<void> _configureEngineProfile() async {
     } else {
       final local = Platform.environment['LOCALAPPDATA'];
       if (local != null) {
+        // Remembered so "clear website logins on exit" knows which folder the
+        // engine is using (named profile or the plugin's default folder).
+        _localAppData = local;
+        _engineDataDir = ProfilePaths.engineDataDir(
+          profileId: launch.profileId,
+          localAppData: local,
+          exeStem: ProfilePaths.exeStemOf(Platform.resolvedExecutable),
+        );
         dir = ProfilePaths.namedProfileDir(launch.profileId, local);
         if (dir != null) await Directory(dir).create(recursive: true);
       }
@@ -498,8 +531,16 @@ class _BrowserTab {
     () => NativeCdpTransport.attach(WebviewCdpHost(controller), [
       ...kShieldEvents,
       ...kScreencastEvents,
+      ...kSecurityEvents,
     ]),
   );
+
+  /// What the engine says about this page's connection (certificate, TLS,
+  /// mixed content). The lock icon and site panel read it; it is empty until
+  /// the engine reports, and then the UI says the connection is not confirmed
+  /// rather than guessing from the address.
+  final TabSecurity security = TabSecurity();
+  bool securityObserved = false;
 
   /// The connection for site-data and diagnostic calls, or null when the tab
   /// has no live webview (sleeping, not initialised yet, or closing).
@@ -518,6 +559,7 @@ class _BrowserTab {
     // list instead of leaving a spinner or a Resume button that does nothing.
     DownloadService.instance.releaseOwner(controller);
     await _cancelSubscriptions();
+    security.dispose();
     await _cdp.release();
     await controller.dispose();
   }
@@ -574,6 +616,7 @@ class _BrowserTab {
     if (DownloadService.instance.liveCountFor(controller) > 0) return;
     pendingUrl = savedUrl;
     await _cancelSubscriptions();
+    security.detach();
     // The connection belongs to the webview that is about to go. Its
     // bookkeeping resets right here, in the same synchronous stretch as the
     // controller swap below, so nothing can attach to the old webview between.
@@ -977,6 +1020,14 @@ class _BrowserShellState extends State<BrowserShell>
     }
   }
 
+  /// Starts reading [tab]'s connection security from the engine. A tab that has
+  /// no live webview (sleeping) has nothing to read.
+  Future<void> _armSecurity(_BrowserTab tab) async {
+    final cdp = await tab.devToolsForShield();
+    if (cdp == null || !mounted) return;
+    await tab.security.attach(cdp);
+  }
+
   /// Puts the request shield on [tab]'s webview. For a new tab this runs
   /// before its first navigation; false means it is not protected.
   Future<bool> _armShield(_BrowserTab tab) async {
@@ -1109,34 +1160,56 @@ class _BrowserShellState extends State<BrowserShell>
     final anchor = _anchorRect(_identityKey);
     if (origin == null || anchor == null) return;
     final url = tab.url;
-    final scheme = Uri.tryParse(url)?.scheme.toLowerCase();
-    final connection = scheme == 'https'
-        ? SiteConnection.secure
-        : (scheme == 'http' ? SiteConnection.insecure : SiteConnection.internal);
+    // The site's cookies, read once from the engine for this panel and kept in
+    // memory only until it closes (nothing is stored locally or in the cloud).
+    final cookies = tab.devTools().then<CookieSummary?>(
+      (t) => t == null ? null : readCookieSummary(transport: t, url: url),
+    );
     final next = await showAnchoredPanel<String>(
       context,
       anchor: anchor,
       palette: _palette,
       width: 380,
       label: 'Site information',
-      builder: (ctx) => SiteInfoPanel(
-        palette: _palette,
-        origin: origin,
-        connection: connection,
-        connectionDetail: _connectionSecurityMessage(tab),
-        shieldsOn: _shieldsOnFor(url),
-        onShieldsChanged: (on) => _setShieldsFor(url, on),
-        blockedCount: _requestFilter?.blockedByHost[Uri.tryParse(url)?.host ?? ''] ?? 0,
-        trackersEnabled: _requestPolicy.blockTrackers,
-        filterConnected: _filterUp,
-        store: _sitePerms,
-        onClearData: () => Navigator.pop(ctx, 'clear'),
-        onPrivacySettings: () => Navigator.pop(ctx, 'privacy'),
-        onAllPermissions: () => Navigator.pop(ctx, 'permissions'),
+      // Live: the engine's report can arrive while the panel is open.
+      builder: (ctx) => ListenableBuilder(
+        listenable: tab.security,
+        builder: (_, _) {
+          final state = _securityStateFor(tab, url);
+          final view = connectionView(url: url, state: state, loading: tab.isLoading);
+          final cert = state?.certificate;
+          return SiteInfoPanel(
+            palette: _palette,
+            origin: origin,
+            view: view,
+            certificate: cert,
+            onViewCertificate: cert == null || cert.chain.isEmpty ? null : () => Navigator.pop(ctx, 'certificate'),
+            cookies: cookies,
+            shieldsOn: _shieldsOnFor(url),
+            onShieldsChanged: (on) => _setShieldsFor(url, on),
+            blockedCount: _requestFilter?.blockedByHost[Uri.tryParse(url)?.host ?? ''] ?? 0,
+            trackersEnabled: _requestPolicy.blockTrackers,
+            filterConnected: _filterUp,
+            store: _sitePerms,
+            onClearData: () => Navigator.pop(ctx, 'clear'),
+            onPrivacySettings: () => Navigator.pop(ctx, 'privacy'),
+            onAllPermissions: () => Navigator.pop(ctx, 'permissions'),
+          );
+        },
       ),
     );
     if (!mounted) return;
     switch (next) {
+      case 'certificate':
+        final cert = _securityStateFor(tab, url)?.certificate;
+        if (cert != null) {
+          await showCertificateDialog(
+            context,
+            palette: _palette,
+            host: Uri.tryParse(url)?.host ?? '',
+            security: cert,
+          );
+        }
       case 'clear':
         await _confirmClearSiteData(tab);
       case 'privacy':
@@ -1145,6 +1218,11 @@ class _BrowserShellState extends State<BrowserShell>
         await showSitePermissionsManager(context, _palette, _sitePerms);
     }
   }
+
+  /// The engine's connection report for [tab], only while the tab is still on
+  /// [url]'s origin: a report is never shown against a different page.
+  VisibleSecurityState? _securityStateFor(_BrowserTab tab, String url) =>
+      TabSecurity.originOf(tab.url) == TabSecurity.originOf(url) ? tab.security.state : null;
 
   /// "Clear cookies and site data": asks first, then clears this site only.
   Future<void> _confirmClearSiteData(_BrowserTab tab) async {
@@ -1263,6 +1341,7 @@ class _BrowserShellState extends State<BrowserShell>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _exitListener = AppLifecycleListener(onExitRequested: _onExitRequested);
     _scheduleMidnightRefresh();
     unawaited(_loadWallpaper());
     unawaited(_loadCompatPreference());
@@ -1349,6 +1428,14 @@ class _BrowserShellState extends State<BrowserShell>
       BookmarkService.instance.reset();
       WeatherService.instance.reset();
       await PrefsStore.instance.load();
+      // The choice is only known now; if it is "ask every launch", whatever was
+      // written while the vault was still locked is deleted here.
+      await AppServices.account.stayPolicy.setAskEveryLaunch(
+        await PrefsStore.instance.getBool(kAskEveryLaunchPref) ?? false,
+      );
+      EngineDataPolicy.instance.set(
+        await PrefsStore.instance.getBool(kClearEngineDataPref) ?? false,
+      );
       await _loadCloudPreferences();
       await _reloadAccountData();
       await _restoreSession();
@@ -1356,6 +1443,7 @@ class _BrowserShellState extends State<BrowserShell>
       // Signed out: forget everything that belonged to the account.
       AppServices.cloud.wipe();
       PrefsStore.instance.clearMemory();
+      AppServices.account.stayPolicy.reset();
       WeatherService.instance.reset();
       HistoryService.instance.reset();
       BookmarkService.instance.reset();
@@ -3314,8 +3402,42 @@ class _BrowserShellState extends State<BrowserShell>
     }
   }
 
+  AppLifecycleListener? _exitListener;
+
+  /// On close: when the user chose "clear website logins when Cinder closes",
+  /// saves what must be saved, lets the engine go, and deletes its folder
+  /// (cookies, cache, site storage). Always lets the app exit, and never waits
+  /// long, so a stuck file can never keep Cinder open.
+  Future<AppExitResponse> _onExitRequested() async {
+    final dir = _engineDataDir;
+    final local = _localAppData;
+    if (_isPrivate ||
+        dir == null ||
+        local == null ||
+        !EngineDataPolicy.instance.clearOnExit) {
+      return AppExitResponse.exit;
+    }
+    try {
+      await (() async {
+        _saveSessionNow();
+        await AppServices.cloud.flush();
+        await _requestFilter?.dispose();
+        _requestFilter = null;
+        await _devToolsController?.dispose();
+        for (final tab in [..._tabs, ..._downloadTabs]) {
+          await tab.dispose();
+        }
+        await ProfilePaths.deleteEngineDataDir(dir, local);
+      })().timeout(const Duration(seconds: 12));
+    } catch (_) {
+      // Exit anyway; the folder is tried again at the next clear.
+    }
+    return AppExitResponse.exit;
+  }
+
   @override
   void dispose() {
+    _exitListener?.dispose();
     _updateTimer?.cancel();
     _urlController.removeListener(_onUrlTextChanged);
     _urlFocusNode.removeListener(_onUrlFocusChanged);
@@ -3626,6 +3748,11 @@ class _BrowserShellState extends State<BrowserShell>
       // this webview (bounded waits: a broken filter must never block
       // browsing; a tab that could not be shielded is retried and shown as
       // unprotected meanwhile).
+      if (!tab.securityObserved) {
+        tab.securityObserved = true;
+        tab.security.addListener(_scheduleRebuild);
+      }
+      unawaited(_armSecurity(tab)); // independent of the shields: it only reads
       await _shieldsReady.future.timeout(const Duration(seconds: 5), onTimeout: () {});
       if (_anyShieldOn && mounted) {
         _requestFilter ??= RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
@@ -3666,6 +3793,7 @@ class _BrowserShellState extends State<BrowserShell>
 
       tab.urlSubscription = tab.controller.url.listen((url) {
         tab.url = url;
+        tab.security.pageUrlChanged(url);
         _requestFilter?.pageUrlChanged(tab.id, url);
         _pw?.pageNavigated(tab.id);
         tab.error = null;
@@ -3691,6 +3819,7 @@ class _BrowserShellState extends State<BrowserShell>
         if (!mounted) return;
         tab.isLoading = state == LoadingState.loading;
         if (!tab.isLoading && tab.url.isNotEmpty) {
+          tab.security.pageFinishedLoading();
           unawaited(
             FaviconService.instance.refresh(
               pageUrl: tab.url,
@@ -6421,14 +6550,15 @@ class _BrowserShellState extends State<BrowserShell>
   }
 
   Widget _addressBar(_BrowserTab tab) {
-    final scheme = Uri.tryParse(tab.url)?.scheme.toLowerCase();
-    final isHttp = _isHttpConnection(tab);
-    final IconData identityIcon = tab.url.isEmpty
-        ? Icons.search_rounded
-        : isHttp
-        ? Icons.warning_amber_rounded
-        : (scheme == 'https' ? Icons.lock_rounded : Icons.info_outline_rounded);
-    final identityColor = isHttp ? const Color(0xFFE08A1E) : _palette.muted;
+    // What the engine reported for this page, not a guess from the address.
+    final view = connectionView(url: tab.url, state: tab.security.state, loading: tab.isLoading);
+    final IconData identityIcon = switch (view.kind) {
+      ConnectionKind.secure => Icons.lock_rounded,
+      ConnectionKind.internal => Icons.info_outline_rounded,
+      _ => connectionIcon(view.kind),
+    };
+    final warnColor = connectionColor(view.kind);
+    final identityColor = warnColor ?? _palette.muted;
     return CompositedTransformTarget(
       link: _addressBarLayerLink,
       child: AnimatedBuilder(
@@ -6442,9 +6572,7 @@ class _BrowserShellState extends State<BrowserShell>
             child: Row(
               children: [
                 Tooltip(
-                  message: isHttp
-                      ? 'Connection not secure · site information'
-                      : (scheme == 'https' ? 'Connection secure · site information' : 'Site information'),
+                  message: view.label.isEmpty ? 'Site information' : '${view.label} · site information',
                   child: Semantics(
                     button: true,
                     label: 'Site information and permissions',
@@ -6456,8 +6584,8 @@ class _BrowserShellState extends State<BrowserShell>
                     margin: const EdgeInsets.only(left: 6),
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                     decoration: BoxDecoration(
-                      color: isHttp
-                          ? const Color(0xFFE08A1E).withValues(alpha: 0.14)
+                      color: warnColor != null
+                          ? warnColor.withValues(alpha: 0.14)
                           : _palette.hover.withValues(alpha: 0.5),
                       borderRadius: BorderRadius.circular(6),
                     ),
@@ -6556,23 +6684,6 @@ class _BrowserShellState extends State<BrowserShell>
         },
       ),
     );
-  }
-
-  bool _isHttpConnection(_BrowserTab tab) =>
-      Uri.tryParse(tab.url)?.scheme.toLowerCase() == 'http';
-
-  String _connectionSecurityMessage(_BrowserTab tab) {
-    final scheme = Uri.tryParse(tab.url)?.scheme.toLowerCase();
-    if (scheme == 'https') {
-      return 'This page was loaded over HTTPS, so what you send and receive is encrypted '
-          'on its way. The browser engine checks the site’s certificate; Cinder cannot show '
-          'certificate details yet.';
-    }
-    if (scheme == 'http') {
-      return 'Not secure: this page was loaded over HTTP, so others on your network could '
-          'read or change it. Don’t enter passwords or payment details here.';
-    }
-    return 'Connection security details are unavailable for this address.';
   }
 
   Widget _buildPage(_BrowserTab tab) {

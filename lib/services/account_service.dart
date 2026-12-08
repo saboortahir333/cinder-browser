@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:saboor_browser/security/kdf_upgrade.dart';
 import 'package:saboor_browser/security/recovery_rotation.dart';
 import 'package:saboor_browser/security/secure_storage.dart';
+import 'package:saboor_browser/security/stay_signed_in.dart';
 import 'package:saboor_browser/security/vault_crypto.dart';
 import 'package:saboor_browser/services/cloud_store.dart';
 
@@ -41,13 +42,35 @@ class AccountService extends ChangeNotifier implements VaultKeySource {
   AccountService({
     SupabaseClient? client,
     SecretStore? secrets,
+    StaySignedIn? policy,
   }) : _clientOverride = client,
-       _cache = MasterKeyCache(secrets ?? const OsSecretStore());
+       _policy = policy ?? StaySignedIn.instance,
+       _cache = MasterKeyCache(secrets ?? const OsSecretStore(), policy: policy) {
+    // "Ask every launch": deleting or rewriting the cached vault key when the
+    // setting changes, and redrawing anything that shows the setting.
+    _policy.addHooks(
+      wipe: () async {
+        final uid = userId;
+        if (uid != null) await _cache.clear(uid);
+      },
+      rewrite: () async {
+        final uid = userId;
+        final key = _masterKey;
+        if (uid != null && key != null) await _cache.save(uid, key);
+      },
+    );
+    _policy.addListener(notifyListeners);
+  }
 
   static final AccountService instance = AccountService();
 
   final SupabaseClient? _clientOverride;
   final MasterKeyCache _cache;
+  final StaySignedIn _policy;
+
+  /// Whether this device may keep the sign-in session and vault key (see
+  /// [StaySignedIn]). Changing it deletes or rewrites both at once.
+  StaySignedIn get stayPolicy => _policy;
 
   AccountState _state = AccountState.guest;
   Uint8List? _masterKey;

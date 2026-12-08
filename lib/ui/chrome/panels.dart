@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/security/connection_security.dart';
+import 'package:saboor_browser/security/cookie_summary.dart';
 import 'package:saboor_browser/security/protection_state.dart';
 import 'package:saboor_browser/security/site_permissions.dart';
 import 'package:saboor_browser/ui/brand/ash_mascot.dart';
@@ -573,15 +575,39 @@ class _ZoomRow extends StatelessWidget {
 // Site information (lock icon)
 // ---------------------------------------------------------------------------
 
-enum SiteConnection { secure, insecure, internal }
+/// The icon the lock slot shows for a connection (address bar and panel).
+IconData connectionIcon(ConnectionKind kind) => switch (kind) {
+  ConnectionKind.secure || ConnectionKind.checking => Icons.lock_outline_rounded,
+  ConnectionKind.notFullySecure || ConnectionKind.insecureHttp => Icons.warning_amber_rounded,
+  ConnectionKind.certificateError => Icons.gpp_bad_outlined,
+  ConnectionKind.unverified => Icons.info_outline_rounded,
+  ConnectionKind.internal => Icons.lock_outline_rounded,
+  ConnectionKind.none => Icons.search_rounded,
+};
+
+/// The colour for a connection's icon and label: amber for "weaker than it
+/// should be", red for a connection the engine does not trust.
+Color? connectionColor(ConnectionKind kind) => switch (kind) {
+  ConnectionKind.notFullySecure || ConnectionKind.insecureHttp => const Color(0xFFE08A1E),
+  ConnectionKind.certificateError => const Color(0xFFD64545),
+  _ => null,
+};
+
+String _date(DateTime? d) {
+  if (d == null) return '';
+  final l = d.toLocal();
+  return '${l.year}-${l.month.toString().padLeft(2, '0')}-${l.day.toString().padLeft(2, '0')}';
+}
 
 class SiteInfoPanel extends StatefulWidget {
   const SiteInfoPanel({
     super.key,
     required this.palette,
     required this.origin,
-    required this.connection,
-    required this.connectionDetail,
+    required this.view,
+    this.certificate,
+    this.onViewCertificate,
+    this.cookies,
     required this.shieldsOn,
     required this.onShieldsChanged,
     required this.blockedCount,
@@ -595,8 +621,19 @@ class SiteInfoPanel extends StatefulWidget {
 
   final BrowserPalette palette;
   final String origin;
-  final SiteConnection connection;
-  final String connectionDetail;
+
+  /// What the lock says, from the engine's report (see [connectionView]).
+  final ConnectionView view;
+
+  /// The engine's TLS and certificate facts for this page, if it reported any.
+  final CertificateSecurityState? certificate;
+
+  /// Opens the certificate viewer. Null hides the row.
+  final VoidCallback? onViewCertificate;
+
+  /// The site's cookies, read from the engine when the panel opened. Held in
+  /// memory for the life of the panel only. Null hides the row.
+  final Future<CookieSummary?>? cookies;
   final bool shieldsOn;
   final ValueChanged<bool> onShieldsChanged;
   final int blockedCount;
@@ -617,22 +654,26 @@ class SiteInfoPanel extends StatefulWidget {
 }
 
 class _SiteInfoPanelState extends State<SiteInfoPanel> {
-  bool _detail = false;
+  // A connection with a problem opens with its reasons showing.
+  late bool _detail = widget.view.isWarning;
   bool _perms = false;
   late bool _shields = widget.shieldsOn;
+
+  @override
+  void didUpdateWidget(SiteInfoPanel old) {
+    super.didUpdateWidget(old);
+    // The engine's report can arrive after the panel opened: a problem in it
+    // must not stay folded away.
+    if (widget.view.isWarning && !old.view.isWarning) _detail = true;
+  }
 
   @override
   Widget build(BuildContext context) {
     final p = widget.palette;
     final host = hostLabel(widget.origin);
-    final secure = widget.connection == SiteConnection.secure;
-    final insecure = widget.connection == SiteConnection.insecure;
-    final connLabel = secure
-        ? 'Connection secure'
-        : insecure
-        ? 'Connection not secure'
-        : 'Cinder page';
-    final connColor = insecure ? const Color(0xFFE08A1E) : p.ink;
+    final view = widget.view;
+    final connLabel = view.label;
+    final connColor = connectionColor(view.kind) ?? p.ink;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -644,7 +685,10 @@ class _SiteInfoPanelState extends State<SiteInfoPanel> {
             children: [
               SiteGlyph(host: Uri.tryParse(widget.origin)?.host ?? host, size: 18, radius: 5),
               const SizedBox(width: 8),
+              // Both halves can shrink: a long host and a long status
+              // ("Connection not confirmed") share the row without overflowing.
               Expanded(
+                flex: 2,
                 child: Text(
                   host,
                   maxLines: 1,
@@ -652,31 +696,37 @@ class _SiteInfoPanelState extends State<SiteInfoPanel> {
                   style: TextStyle(color: p.ink, fontSize: 13.5, fontWeight: FontWeight.w600),
                 ),
               ),
-              Semantics(
-                button: true,
-                label: '$connLabel. ${_detail ? 'Hide' : 'Show'} details',
-                excludeSemantics: true,
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => setState(() => _detail = !_detail),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          insecure ? Icons.warning_amber_rounded : Icons.lock_outline_rounded,
-                          size: 16,
-                          color: connColor,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(connLabel, style: TextStyle(color: connColor, fontSize: 12.5)),
-                        Icon(
-                          _detail ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
-                          size: 18,
-                          color: p.muted,
-                        ),
-                      ],
+              Flexible(
+                flex: 3,
+                child: Semantics(
+                  button: true,
+                  label: '$connLabel. ${_detail ? 'Hide' : 'Show'} details',
+                  excludeSemantics: true,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => setState(() => _detail = !_detail),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(connectionIcon(view.kind), size: 16, color: connColor),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              connLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: connColor, fontSize: 12.5),
+                            ),
+                          ),
+                          Icon(
+                            _detail ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
+                            size: 18,
+                            color: p.muted,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -684,12 +734,8 @@ class _SiteInfoPanelState extends State<SiteInfoPanel> {
             ],
           ),
         ),
-        if (_detail)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: Text(widget.connectionDetail, style: TextStyle(color: p.muted, fontSize: 12, height: 1.4)),
-          ),
-        if (widget.connection != SiteConnection.internal) ...[
+        if (_detail) _connectionDetail(p, view),
+        if (view.kind != ConnectionKind.internal) ...[
           ValueListenableBuilder<bool>(
             valueListenable: widget.filterConnected,
             builder: (context, connected, _) {
@@ -821,6 +867,10 @@ class _SiteInfoPanelState extends State<SiteInfoPanel> {
               );
             },
           ),
+          if (widget.cookies != null) ...[
+            PanelDivider(p),
+            CookiesSection(palette: p, future: widget.cookies!),
+          ],
           PanelDivider(p),
           PanelRow(
             palette: p,
@@ -838,6 +888,158 @@ class _SiteInfoPanelState extends State<SiteInfoPanel> {
         ] else
           const SizedBox(height: 8),
       ],
+    );
+  }
+
+  /// The expanded connection section: what the engine reported, in plain words.
+  Widget _connectionDetail(BrowserPalette p, ConnectionView view) {
+    final cert = widget.certificate;
+    final muted = TextStyle(color: p.muted, fontSize: 12, height: 1.4);
+    final ink = TextStyle(color: p.ink, fontSize: 12, height: 1.4);
+    final accent = connectionColor(view.kind) ?? p.muted;
+    Widget fact(String name, String value) => value.isEmpty
+        ? const SizedBox.shrink()
+        : Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(width: 92, child: Text(name, style: muted)),
+                Expanded(child: Text(value, style: ink)),
+              ],
+            ),
+          );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(view.summary, style: muted),
+          for (final reason in view.reasons)
+            Padding(
+              padding: const EdgeInsets.only(top: 5),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6, right: 8),
+                    child: Icon(Icons.circle, size: 5, color: accent),
+                  ),
+                  Expanded(child: Text(reason, style: ink)),
+                ],
+              ),
+            ),
+          if (cert != null) ...[
+            const SizedBox(height: 8),
+            fact('Issued to', cert.subjectName),
+            fact(view.kind == ConnectionKind.certificateError ? 'Issued by' : 'Verified by', cert.issuer),
+            fact('Valid until', _date(cert.validTo)),
+            fact('Protocol', cert.protocol),
+            fact('Encryption', cert.cipher),
+            fact('Key exchange', cert.keyExchangeGroup.isNotEmpty ? cert.keyExchangeGroup : cert.keyExchange),
+          ],
+          if (cert != null && cert.chain.isNotEmpty && widget.onViewCertificate != null)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(onPressed: widget.onViewCertificate, child: const Text('View certificate…')),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// "Cookies: 3 in use", expandable to the cookie names, who set them and when
+/// they end. Values are never read or shown.
+class CookiesSection extends StatefulWidget {
+  const CookiesSection({super.key, required this.palette, required this.future});
+
+  final BrowserPalette palette;
+  final Future<CookieSummary?> future;
+
+  /// How many cookies the open list draws (the count is always complete).
+  static const int shown = 30;
+
+  @override
+  State<CookiesSection> createState() => _CookiesSectionState();
+}
+
+class _CookiesSectionState extends State<CookiesSection> {
+  bool _open = false;
+
+  static String _value(AsyncSnapshot<CookieSummary?> s) {
+    if (s.connectionState != ConnectionState.done) return '…';
+    final c = s.data;
+    if (c == null) return 'Unavailable';
+    if (c.total == 0) return 'None';
+    return '${c.total} in use';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    return FutureBuilder<CookieSummary?>(
+      future: widget.future,
+      builder: (context, snap) {
+        final c = snap.data;
+        final canOpen = c != null && c.cookies.isNotEmpty;
+        final muted = TextStyle(color: p.muted, fontSize: 11.5, height: 1.35);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            PanelRow(
+              palette: p,
+              label: 'Cookies',
+              value: _value(snap),
+              chevron: canOpen,
+              expanded: canOpen ? _open : null,
+              onTap: canOpen ? () => setState(() => _open = !_open) : null,
+            ),
+            if (canOpen && _open)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 12, 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final k in c.cookies.take(CookiesSection.shown))
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 5),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              k.name.isEmpty ? '(no name)' : k.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: p.ink, fontSize: 12),
+                            ),
+                            Text(
+                              [
+                                k.domain,
+                                k.session ? 'Session' : (k.expires == null ? 'Persistent' : 'Expires ${_date(k.expires)}'),
+                                if (k.secure) 'Secure',
+                                if (k.httpOnly) 'HTTP only',
+                              ].where((s) => s.isNotEmpty).join(' · '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: muted,
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (c.total > CookiesSection.shown)
+                      Text('and ${c.total - CookiesSection.shown} more', style: muted),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Cookies this site can send. Their contents are never read or kept by Cinder.',
+                      style: muted,
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }

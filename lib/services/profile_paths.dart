@@ -35,6 +35,88 @@ class ProfilePaths {
     return '$localAppData${sep}Cinder${sep}Profiles$sep$profileId${sep}WebView2';
   }
 
+  static final RegExp _exeStemPattern = RegExp(r'^[A-Za-z0-9._ -]{1,100}$');
+
+  /// The program's file name without folder or `.exe`, as the WebView2 plugin
+  /// uses it to name the default profile's folder.
+  static String exeStemOf(String resolvedExecutable) {
+    final name = resolvedExecutable.split(RegExp(r'[\\/]')).last;
+    return name.toLowerCase().endsWith('.exe')
+        ? name.substring(0, name.length - 4)
+        : name;
+  }
+
+  /// The folder the engine keeps cookies and site data in for [profileId]:
+  /// a named profile's own folder, or the plugin's default folder
+  /// (`%LOCALAPPDATA%\flutter_webview_windows\<program>`). Null when it cannot
+  /// be worked out safely.
+  static String? engineDataDir({
+    required String profileId,
+    required String localAppData,
+    required String exeStem,
+  }) {
+    if (profileId != 'default') return namedProfileDir(profileId, localAppData);
+    if (!_exeStemPattern.hasMatch(exeStem) || exeStem == '.' || exeStem == '..') {
+      return null;
+    }
+    final sep = Platform.pathSeparator;
+    return '$localAppData${sep}flutter_webview_windows$sep$exeStem';
+  }
+
+  /// True when [path] is exactly one of the two engine folders Cinder uses
+  /// under [localAppData] and nothing else, so a bad path can never be deleted.
+  static bool isEngineDataDir(String path, String localAppData) {
+    String norm(String s) {
+      var v = s.replaceAll('/', '\\');
+      while (v.endsWith('\\')) {
+        v = v.substring(0, v.length - 1);
+      }
+      return v.toLowerCase();
+    }
+
+    final root = norm(localAppData);
+    final p = norm(path);
+    if (root.isEmpty || !p.startsWith('$root\\')) return false;
+    final parts = p.substring(root.length + 1).split('\\');
+    if (parts.length == 2 && parts[0] == 'flutter_webview_windows') {
+      return parts[1] != '.' && parts[1] != '..' && _exeStemPattern.hasMatch(parts[1]);
+    }
+    if (parts.length == 4 &&
+        parts[0] == 'cinder' &&
+        parts[1] == 'profiles' &&
+        parts[3] == 'webview2') {
+      return profileIdPattern.hasMatch(parts[2]);
+    }
+    return false;
+  }
+
+  /// Deletes the engine's data folder (cookies, cache, site storage) after the
+  /// engine has let go of it. Only the exact folders [isEngineDataDir] accepts,
+  /// and never through a link. Retries briefly because the engine's own
+  /// processes release their files a moment after the last web view closes.
+  /// Returns true when the folder is gone.
+  static Future<bool> deleteEngineDataDir(
+    String path,
+    String localAppData, {
+    int attempts = 8,
+    Duration wait = const Duration(milliseconds: 400),
+  }) async {
+    if (!isEngineDataDir(path, localAppData)) return false;
+    for (var i = 0; i < attempts; i++) {
+      try {
+        final type = FileSystemEntity.typeSync(path, followLinks: false);
+        if (type == FileSystemEntityType.notFound) return true;
+        if (type != FileSystemEntityType.directory) return false;
+        await Directory(path).delete(recursive: true);
+        return true;
+      } catch (_) {
+        if (i < attempts - 1) await Future<void>.delayed(wait);
+      }
+    }
+    return FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.notFound;
+  }
+
   /// Deletes [path] only if it is a real (non-link) directory directly inside
   /// [tempRoot] whose name matches the private-dir pattern. Anything else is
   /// ignored, so a bad path can never delete user data.

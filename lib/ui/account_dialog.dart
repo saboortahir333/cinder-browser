@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
 import 'package:saboor_browser/security/recovery_rotation.dart';
+import 'package:saboor_browser/security/stay_signed_in.dart';
 import 'package:saboor_browser/services/account_service.dart';
 import 'package:saboor_browser/services/app_services.dart';
+import 'package:saboor_browser/services/engine_data_policy.dart';
+import 'package:saboor_browser/services/prefs_store.dart';
 import 'package:saboor_browser/ui/passphrase_meter.dart';
 import 'package:saboor_browser/ui/recovery_key_panel.dart';
 
@@ -234,11 +237,35 @@ class _AccountDialogState extends State<_AccountDialog> {
     _title('Sync is on'),
     _body(
       'Signed in as ${_account.email ?? 'your account'}. History, bookmarks, '
-      'tabs and settings are end-to-end encrypted and synced. Nothing is '
-      'stored on this computer except the browser engine\'s cookies/cache '
-      'and your sign-in token (protected by Windows).',
+      'tabs and settings are end-to-end encrypted and synced. '
+      '${_localNote()}',
     ),
-    const SizedBox(height: 16),
+    const SizedBox(height: 8),
+    SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      dense: true,
+      title: Text('Ask every time I open Cinder', style: TextStyle(color: _p.ink)),
+      subtitle: Text(
+        'Keep nothing on this computer to stay signed in. You will enter your '
+        'account password and sync passphrase at every start.',
+        style: TextStyle(color: _p.ink.withValues(alpha: 0.7)),
+      ),
+      value: _account.stayPolicy.askEveryLaunch,
+      onChanged: _busy ? null : _setAskEveryLaunch,
+    ),
+    SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      dense: true,
+      title: Text('Clear website logins when Cinder closes', style: TextStyle(color: _p.ink)),
+      subtitle: Text(
+        'Deletes the browser engine\'s cookies, cache and site data on this '
+        'computer at exit. Websites will ask you to sign in again.',
+        style: TextStyle(color: _p.ink.withValues(alpha: 0.7)),
+      ),
+      value: EngineDataPolicy.instance.clearOnExit,
+      onChanged: _busy ? null : _setClearOnExit,
+    ),
+    const SizedBox(height: 8),
     Text('Change sync passphrase', style: _label()),
     const SizedBox(height: 8),
     _field(_passphrase, 'New passphrase (12+ characters)', secret: true),
@@ -290,6 +317,44 @@ class _AccountDialogState extends State<_AccountDialog> {
       onDone: () => setState(() => _recoveryKey = null),
     ),
   ];
+
+  /// What this computer keeps, in plain words, for the current settings.
+  String _localNote() {
+    final engine = EngineDataPolicy.instance.clearOnExit
+        ? 'the browser engine\'s cookies/cache (deleted when Cinder closes)'
+        : 'the browser engine\'s cookies/cache';
+    return _account.stayPolicy.askEveryLaunch
+        ? 'Nothing is stored on this computer except $engine.'
+        : 'Nothing is stored on this computer except $engine, your sign-in '
+              'token and your unlock key (both protected by Windows).';
+  }
+
+  /// Saves "clear website logins on exit" (encrypted, in the cloud
+  /// preferences). The folder itself is deleted when Cinder closes.
+  Future<void> _setClearOnExit(bool value) async {
+    await PrefsStore.instance.setBool(kClearEngineDataPref, value);
+    EngineDataPolicy.instance.set(value);
+    if (mounted) setState(() {});
+  }
+
+  /// Saves the choice (encrypted, in the cloud preferences) and applies it at
+  /// once: on deletes the stored sign-in token and unlock key, off writes them.
+  Future<void> _setAskEveryLaunch(bool value) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+      _info = null;
+    });
+    await PrefsStore.instance.setBool(kAskEveryLaunchPref, value);
+    final ok = await _account.stayPolicy.setAskEveryLaunch(value);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (!ok) {
+        _error = 'Could not update everything stored on this computer. Try again.';
+      }
+    });
+  }
 
   /// Asks for a new recovery key. Nothing is stored yet: the key is only
   /// shown, and stored when the user confirms on the next screen.
