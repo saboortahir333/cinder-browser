@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import 'package:saboor_browser/security/passphrase_strength.dart';
+
 /// End-to-end encryption primitives for Cinder cloud sync.
 ///
 /// Threat model: Supabase (operators, backups, a database breach, a leaked
@@ -26,11 +28,28 @@ class VaultCrypto {
   static const int formatVersion = 1;
   static final AesGcm _aes = AesGcm.with256bits();
 
-  /// OWASP-recommended Argon2id minimum (19 MiB, t=2, p=1). Stored with the
-  /// key bundle so it can be raised later without breaking old vaults.
+  /// Size of the recovery key for new vaults: 256 bits. Quantum search
+  /// (Grover) halves the effective strength of a symmetric key, so the
+  /// original 160 bits would have left about 80.
+  static const int recoveryKeyBytes = 32;
+
+  /// Vaults made before the change have a 160-bit recovery key. They are still
+  /// accepted when typed in, and unlock exactly as before.
+  static const int _legacyRecoveryKeyBytes = 20;
+
+  /// Argon2id settings for new vaults: 64 MiB, 3 passes, one lane. This is the
+  /// memory/time pair of RFC 9106's reduced-memory recommendation (the RFC
+  /// also uses 4 lanes; we use one because the pure-Dart implementation runs
+  /// lanes one after another, so extra lanes would only cost time). About 0.4 s
+  /// on a current PC. Stored with the key bundle, so it can be raised again
+  /// without breaking old vaults.
+  ///
+  /// Vaults made before this was raised (19 MiB, 2 passes: the OWASP minimum)
+  /// still open with the values stored in their bundle, and are moved to this
+  /// setting by [upgradeKdf] the next time they are unlocked.
   static const KdfParams defaultKdf = KdfParams(
-    memoryKib: 19456,
-    iterations: 2,
+    memoryKib: 65536,
+    iterations: 3,
     parallelism: 1,
   );
 
@@ -39,6 +58,9 @@ class VaultCrypto {
   static const int _maxMemoryKib = 262144; // 256 MiB
   static const int _maxIterations = 10;
   static const int _maxParallelism = 8;
+
+  // Floors stay at the original minimum on purpose: raising them would lock
+  // out every vault created with the old default.
   static const int _minMemoryKib = 19456;
   static const int _minIterations = 2;
 
@@ -55,7 +77,7 @@ class VaultCrypto {
 
     final masterKey = _randomBytes(32);
     final salt = _randomBytes(16);
-    final recoveryBytes = _randomBytes(20); // 160 bits
+    final recoveryBytes = _randomBytes(recoveryKeyBytes);
 
     final kek = await _deriveKek(passphrase, salt, params);
     final wrapped = await _wrap(
@@ -132,6 +154,100 @@ class VaultCrypto {
     );
   }
 
+  /// Whether a bundle's key derivation is weaker than [defaultKdf] in memory
+  /// or passes. A vault that is already stronger is never made weaker.
+  static bool needsKdfUpgrade(KdfParams current) =>
+      current.memoryKib < defaultKdf.memoryKib ||
+      current.iterations < defaultKdf.iterations;
+
+  /// Re-wraps the master key under the same passphrase with a fresh salt and
+  /// at least the strength of [defaultKdf], keeping every setting that was
+  /// already stronger. Returns `null` when [current] is already strong enough.
+  ///
+  /// Call it only after [unlockWithPassphrase] succeeded with [passphrase]
+  /// (so the passphrase is known to be right and is not re-checked against
+  /// today's policy, which a vault made under an older policy may not meet).
+  /// The recovery-key copy is carried over untouched, and the new wrapping is
+  /// opened again in memory before it is returned, so a bundle that could not
+  /// be unlocked is never handed out.
+  static Future<KeyBundle?> upgradeKdf({
+    required String userId,
+    required String passphrase,
+    required Uint8List masterKey,
+    required KeyBundle current,
+  }) async {
+    if (masterKey.length != 32) {
+      throw ArgumentError('The master key must be 32 bytes.');
+    }
+    if (!needsKdfUpgrade(current.params)) return null;
+    final params = KdfParams(
+      memoryKib: max(current.params.memoryKib, defaultKdf.memoryKib),
+      iterations: max(current.params.iterations, defaultKdf.iterations),
+      parallelism: max(current.params.parallelism, defaultKdf.parallelism),
+    );
+    _validateParams(params);
+    final salt = _randomBytes(16);
+    final kek = await _deriveKek(passphrase, salt, params);
+    final aad = _wrapAad('pass', userId);
+    final wrapped = await _wrap(masterKey, kek, aad);
+    final check = await _unwrap(wrapped, kek, aad);
+    if (check == null || !_sameBytes(check, masterKey)) {
+      throw StateError('Re-wrapped key did not verify.');
+    }
+    return KeyBundle(
+      kdfSalt: _b64(salt),
+      params: params,
+      wrappedMasterKey: wrapped,
+      recoveryWrappedMasterKey: current.recoveryWrappedMasterKey,
+    );
+  }
+
+  /// Makes a new recovery key and the master key wrapped under it, without
+  /// changing anything stored. The caller shows [RecoveryRotation.recoveryKey]
+  /// to the user and stores [RecoveryRotation.wrappedMasterKey] only after the
+  /// user has confirmed they saved it; until then the current key keeps
+  /// working. The passphrase wrapping is not touched.
+  ///
+  /// [masterKey] is copied first thing: it can be wiped by a sign-out while
+  /// this runs, and wrapping a zeroed key would lock the user out. The new
+  /// wrapping is opened again in memory before it is returned.
+  static Future<RecoveryRotation> createRecoveryRotation({
+    required String userId,
+    required Uint8List masterKey,
+    required KeyBundle current,
+  }) async {
+    if (masterKey.length != 32) {
+      throw ArgumentError('The master key must be 32 bytes.');
+    }
+    final key = Uint8List.fromList(masterKey);
+    try {
+      final recoveryBytes = _randomBytes(recoveryKeyBytes);
+      final kek = await _recoveryKek(recoveryBytes);
+      final aad = _wrapAad('recovery', userId);
+      final wrapped = await _wrap(key, kek, aad);
+      final check = await _unwrap(wrapped, kek, aad);
+      if (check == null || !_sameBytes(check, key)) {
+        throw StateError('Re-wrapped key did not verify.');
+      }
+      return RecoveryRotation(
+        recoveryKey: _formatRecoveryKey(recoveryBytes),
+        wrappedMasterKey: wrapped,
+        previousWrappedMasterKey: current.recoveryWrappedMasterKey,
+      );
+    } finally {
+      key.fillRange(0, key.length, 0);
+    }
+  }
+
+  static bool _sameBytes(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+  }
+
   /// Encrypts [plaintext] into a self-describing envelope string.
   static Future<String> encryptRecord({
     required Uint8List masterKey,
@@ -176,7 +292,18 @@ class VaultCrypto {
   }
 
   /// Returns a human-readable problem, or `null` when acceptable.
-  static String? validatePassphrase(String passphrase) {
+  ///
+  /// This judges a passphrase being *chosen* (vault creation, passphrase
+  /// change). It must never be applied to one typed to unlock: vaults made
+  /// under earlier, looser rules have to keep opening.
+  ///
+  /// [personal] are words tied to this user, such as the part of the e-mail
+  /// address before the `@`; a passphrase that contains one (4+ characters) is
+  /// refused.
+  static String? validatePassphrase(
+    String passphrase, {
+    List<String> personal = const [],
+  }) {
     if (passphrase.length < 12) {
       return 'Use at least 12 characters.';
     }
@@ -196,6 +323,16 @@ class VaultCrypto {
     if (weak.contains(lower)) return 'That passphrase is too common.';
     if (passphrase.trim().length < 12) {
       return 'Passphrase cannot be mostly spaces.';
+    }
+    for (final hint in personal) {
+      final h = hint.trim().toLowerCase();
+      if (h.length >= 4 && lower.contains(h)) {
+        return 'Your passphrase should not contain your e-mail name.';
+      }
+    }
+    if (!estimatePassphrase(passphrase).acceptable) {
+      return 'That passphrase is too easy to guess. Use four or five '
+          'unrelated words, or mix in digits and symbols.';
     }
     return null;
   }
@@ -327,6 +464,14 @@ class VaultCrypto {
   // Crockford-style base32 (no I, L, O, U) in groups of 4 for easy transcription.
   static const String _alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
+  // Characters in the written key: 20 bytes (160 bits) -> 32, 32 bytes
+  // (256 bits) -> 52. 256 is not a multiple of 5, so the last character
+  // carries 1 key bit and 4 zero padding bits.
+  static const Map<int, int> _recoveryCharsToBytes = {
+    32: _legacyRecoveryKeyBytes,
+    52: recoveryKeyBytes,
+  };
+
   static String _formatRecoveryKey(Uint8List bytes) {
     final out = StringBuffer();
     var buffer = 0;
@@ -340,12 +485,30 @@ class VaultCrypto {
       }
       buffer &= (1 << bits) - 1;
     }
-    final raw = out.toString(); // 160 bits -> 32 chars
+    if (bits > 0) {
+      // Left-align the leftover bits in a final character, padded with zeros.
+      out.write(_alphabet[(buffer << (5 - bits)) & 31]);
+    }
+    final raw = out.toString();
     final groups = <String>[];
     for (var i = 0; i < raw.length; i += 4) {
       groups.add(raw.substring(i, min(i + 4, raw.length)));
     }
     return groups.join('-');
+  }
+
+  /// Splits a written recovery key into lines of [groupsPerLine] groups, for
+  /// showing it on screen without it wrapping in the middle of a group. The
+  /// copy that goes to the clipboard stays the single dashed line; spaces and
+  /// line breaks are ignored when a key is typed or pasted back.
+  static List<String> recoveryKeyLines(String key, {int groupsPerLine = 4}) {
+    assert(groupsPerLine > 0);
+    final groups = key.split('-').where((g) => g.isNotEmpty).toList();
+    final lines = <String>[];
+    for (var i = 0; i < groups.length; i += groupsPerLine) {
+      lines.add(groups.sublist(i, min(i + groupsPerLine, groups.length)).join('-'));
+    }
+    return lines;
   }
 
   static Uint8List? _parseRecoveryKey(String input) {
@@ -355,7 +518,8 @@ class VaultCrypto {
         .replaceAll('O', '0')
         .replaceAll('I', '1')
         .replaceAll('L', '1');
-    if (cleaned.length != 32) return null;
+    final expectedBytes = _recoveryCharsToBytes[cleaned.length];
+    if (expectedBytes == null) return null;
     final bytes = <int>[];
     var buffer = 0;
     var bits = 0;
@@ -370,7 +534,10 @@ class VaultCrypto {
         buffer &= (1 << bits) - 1;
       }
     }
-    return bytes.length == 20 ? Uint8List.fromList(bytes) : null;
+    // Whatever is left over is padding and must be zero, so a key has exactly
+    // one written form (a mistyped last character is caught, not ignored).
+    if (buffer != 0) return null;
+    return bytes.length == expectedBytes ? Uint8List.fromList(bytes) : null;
   }
 }
 
@@ -401,6 +568,14 @@ class KeyBundle {
   final String wrappedMasterKey;
   final String? recoveryWrappedMasterKey;
 
+  /// The same bundle with its recovery-key copy replaced.
+  KeyBundle copyWithRecovery(String recoveryWrapped) => KeyBundle(
+    kdfSalt: kdfSalt,
+    params: params,
+    wrappedMasterKey: wrappedMasterKey,
+    recoveryWrappedMasterKey: recoveryWrapped,
+  );
+
   Map<String, dynamic> toRow() => {
     'kdf': 'argon2id',
     'kdf_salt': kdfSalt,
@@ -427,6 +602,25 @@ class KeyBundle {
       return null;
     }
   }
+}
+
+/// A new recovery key, ready to be shown and then stored.
+class RecoveryRotation {
+  const RecoveryRotation({
+    required this.recoveryKey,
+    required this.wrappedMasterKey,
+    required this.previousWrappedMasterKey,
+  });
+
+  /// Show to the user exactly once; never persist or log it.
+  final String recoveryKey;
+
+  /// The master key wrapped under [recoveryKey]; this is what gets stored.
+  final String wrappedMasterKey;
+
+  /// The recovery copy this replaces (`null` if the vault had none), used to
+  /// store the new one only if nothing else changed it in the meantime.
+  final String? previousWrappedMasterKey;
 }
 
 class VaultSetup {

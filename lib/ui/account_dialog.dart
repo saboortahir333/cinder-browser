@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
+import 'package:saboor_browser/security/recovery_rotation.dart';
 import 'package:saboor_browser/services/account_service.dart';
 import 'package:saboor_browser/services/app_services.dart';
+import 'package:saboor_browser/ui/passphrase_meter.dart';
+import 'package:saboor_browser/ui/recovery_key_panel.dart';
 
 Future<void> showAccountDialog(BuildContext context, BrowserPalette palette) {
   return showDialog<void>(
@@ -32,13 +34,15 @@ class _AccountDialogState extends State<_AccountDialog> {
   bool _busy = false;
   bool _useRecovery = false;
   bool _obscure = true;
-  bool _savedRecoveryKey = false;
-  bool _copiedRecoveryKey = false;
   String? _error;
   String? _info;
 
   /// Shown once after vault creation, then dropped.
   String? _recoveryKey;
+
+  /// A replacement recovery key that is on screen but not yet stored. Until
+  /// the user confirms, the old key is the one that works.
+  PendingRecoveryKey? _pendingRecovery;
 
   AccountService get _account => AppServices.account;
   BrowserPalette get _p => widget.palette;
@@ -93,6 +97,8 @@ class _AccountDialogState extends State<_AccountDialog> {
               children: [
                 if (_recoveryKey != null)
                   ..._recoveryKeyView()
+                else if (_pendingRecovery != null)
+                  ..._replaceRecoveryView(_pendingRecovery!)
                 else
                   ...switch (_account.state) {
                     AccountState.guest => _guestView(),
@@ -159,6 +165,7 @@ class _AccountDialogState extends State<_AccountDialog> {
     ),
     const SizedBox(height: 16),
     _field(_passphrase, 'Sync passphrase (12+ characters)', secret: true),
+    PassphraseMeter(controller: _passphrase, palette: _p),
     const SizedBox(height: 10),
     _field(_confirm, 'Repeat passphrase', secret: true),
     const SizedBox(height: 16),
@@ -235,15 +242,30 @@ class _AccountDialogState extends State<_AccountDialog> {
     Text('Change sync passphrase', style: _label()),
     const SizedBox(height: 8),
     _field(_passphrase, 'New passphrase (12+ characters)', secret: true),
+    PassphraseMeter(controller: _passphrase, palette: _p),
+    const SizedBox(height: 8),
+    OutlinedButton(
+      onPressed: _busy
+          ? null
+          : () => _run(() => _account.changePassphrase(_passphrase.text)),
+      child: const Text('Update passphrase'),
+    ),
+    const SizedBox(height: 20),
+    Text('Recovery key', style: _label()),
+    const SizedBox(height: 4),
+    _body(
+      'Make a new 256-bit recovery key, for example if yours is an older, '
+      'shorter one or you are not sure where it is. You will see the new key '
+      'first; the current one keeps working until you confirm you saved it.',
+    ),
     const SizedBox(height: 8),
     Row(
       children: [
         OutlinedButton(
-          onPressed: _busy
-              ? null
-              : () => _run(() => _account.changePassphrase(_passphrase.text)),
-          child: const Text('Update passphrase'),
+          onPressed: _busy ? null : _startRecoveryReplacement,
+          child: const Text('Replace recovery key…'),
         ),
+        if (_busy) ...[const SizedBox(width: 12), _spinner()],
         const Spacer(),
         FilledButton.tonal(
           onPressed: _busy ? null : _signOut,
@@ -254,63 +276,68 @@ class _AccountDialogState extends State<_AccountDialog> {
   ];
 
   List<Widget> _recoveryKeyView() => [
-    _title('Save your recovery key'),
-    _body(
-      'If you forget your sync passphrase, this key is the ONLY way to get '
-      'your data back. It is shown once. Store it somewhere safe, such as a '
-      'password manager or a printed copy.',
+    RecoveryKeyPanel(
+      recoveryKey: _recoveryKey!,
+      palette: _p,
+      title: 'Save your recovery key',
+      body:
+          'If you forget your sync passphrase, this key is the ONLY way to get '
+          'your data back. It is shown once. Store it somewhere safe, such as '
+          'a password manager or a printed copy.',
+      confirmLabel: 'Done',
+      // The vault already exists; there is nothing left to save.
+      onConfirm: () async => null,
+      onDone: () => setState(() => _recoveryKey = null),
     ),
-    const SizedBox(height: 16),
-    Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: _p.chrome,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: _p.soft),
-      ),
-      child: SelectableText(
-        _recoveryKey!,
-        style: TextStyle(
-          color: _p.ink,
-          fontSize: 16,
-          fontFamily: 'Consolas',
-          letterSpacing: 1.2,
-        ),
-      ),
-    ),
-    const SizedBox(height: 10),
-    Row(
-      children: [
-        OutlinedButton.icon(
-          icon: const Icon(Icons.copy, size: 16),
-          label: const Text('Copy'),
-          onPressed: () {
-            _copiedRecoveryKey = true;
-            Clipboard.setData(ClipboardData(text: _recoveryKey!));
-          },
-        ),
-      ],
-    ),
-    CheckboxListTile(
-      contentPadding: EdgeInsets.zero,
-      controlAffinity: ListTileControlAffinity.leading,
-      value: _savedRecoveryKey,
-      onChanged: (v) => setState(() => _savedRecoveryKey = v ?? false),
-      title: Text('I have saved my recovery key', style: TextStyle(color: _p.ink)),
-    ),
-    FilledButton(
-      onPressed: _savedRecoveryKey
-          ? () {
-              setState(() => _recoveryKey = null);
-              // Do not leave the recovery key on the clipboard.
-              if (_copiedRecoveryKey) {
-                Clipboard.setData(const ClipboardData(text: ''));
-                _copiedRecoveryKey = false;
-              }
-            }
-          : null,
-      child: const Text('Done'),
+  ];
+
+  /// Asks for a new recovery key. Nothing is stored yet: the key is only
+  /// shown, and stored when the user confirms on the next screen.
+  Future<void> _startRecoveryReplacement() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+      _info = null;
+    });
+    final pending = await _account.prepareRecoveryKeyReplacement();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _pendingRecovery = pending;
+      if (pending == null) {
+        _error = 'Could not make a new recovery key. Unlock your vault and '
+            'try again.';
+      }
+    });
+  }
+
+  List<Widget> _replaceRecoveryView(PendingRecoveryKey pending) => [
+    RecoveryKeyPanel(
+      // A new State per key, so a second replacement starts unticked.
+      key: ValueKey(pending),
+      recoveryKey: pending.recoveryKey,
+      palette: _p,
+      title: 'Your new recovery key',
+      body:
+          'Save this key somewhere safe BEFORE you continue. Your current '
+          'recovery key stops working the moment you confirm. If you close '
+          'this window instead, nothing changes and your current key still '
+          'works.',
+      confirmLabel: 'Replace recovery key',
+      onConfirm: () async => switch (await pending.commit()) {
+        RecoveryCommit.stored => null,
+        RecoveryCommit.changedElsewhere =>
+          'Your recovery key was changed on another device in the meantime. '
+              'Cancel and start again.',
+        RecoveryCommit.failed =>
+          'Could not save the new key. Check your connection and try again. '
+              'Your current key still works.',
+      },
+      onDone: () => setState(() {
+        _pendingRecovery = null;
+        _info = 'Recovery key replaced. Your old recovery key no longer works.';
+      }),
+      onCancel: () => setState(() => _pendingRecovery = null),
     ),
   ];
 

@@ -66,6 +66,7 @@ import 'package:saboor_browser/security/filter_lists.dart';
 import 'package:saboor_browser/security/request_filter.dart';
 import 'package:saboor_browser/security/request_policy.dart';
 import 'package:saboor_browser/security/page_messages.dart';
+import 'package:saboor_browser/security/webview_runtime.dart';
 import 'package:saboor_browser/passwords/page_bridge.dart';
 import 'package:saboor_browser/passwords/password_manager.dart';
 import 'package:saboor_browser/passwords/password_origin.dart';
@@ -1157,6 +1158,7 @@ class _BrowserShellState extends State<BrowserShell>
     unawaited(_initExtensions());
     unawaited(_sitePerms.load());
     unawaited(_startShields());
+    unawaited(_checkEngineRuntime());
     _startPerfDumpIfRequested();
     // Fetch download history from Supabase (Zero local SQLite / disk cache)
     unawaited(DownloadService.instance.initialize());
@@ -1176,6 +1178,38 @@ class _BrowserShellState extends State<BrowserShell>
       (_) => unawaited(_sleepIdleTabs()),
     );
     unawaited(_onAccountChanged());
+  }
+
+  /// Tells the user once per start when the installed WebView2 Runtime is too
+  /// old for quantum-resistant web encryption (and so also for recent security
+  /// fixes). Silent when the version is fine, cannot be read, or the runtime is
+  /// missing (that case already has its own message). Never blocks or throws.
+  Future<void> _checkEngineRuntime() async {
+    if (defaultTargetPlatform != TargetPlatform.windows) return;
+    final String? reported;
+    try {
+      reported = await WebviewController.getWebViewVersion();
+    } catch (_) {
+      return;
+    }
+    final notice = assessWebViewRuntime(reported).notice;
+    if (notice == null) return;
+    // Let the first page and any restored session settle before speaking up.
+    await Future<void>.delayed(const Duration(seconds: 4));
+    if (!mounted) return;
+    // Queued, not replacing: it must not cut off a download notice.
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(notice),
+        duration: const Duration(seconds: 20),
+        action: SnackBarAction(
+          label: 'Update',
+          onPressed: () => unawaited(
+            _createTab(url: kWebView2UpdateUrl, source: NavSource.link),
+          ),
+        ),
+      ),
+    );
   }
 
   AccountState? _lastAccountState;

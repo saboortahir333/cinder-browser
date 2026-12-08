@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:saboor_browser/security/kdf_upgrade.dart';
+import 'package:saboor_browser/security/recovery_rotation.dart';
 import 'package:saboor_browser/security/secure_storage.dart';
 import 'package:saboor_browser/security/vault_crypto.dart';
 import 'package:saboor_browser/services/cloud_store.dart';
@@ -172,7 +174,10 @@ class AccountService extends ChangeNotifier implements VaultKeySource {
     if (uid == null || _state != AccountState.needsVaultSetup) {
       return const AccountResult.fail('Sign in first.');
     }
-    final problem = VaultCrypto.validatePassphrase(passphrase);
+    final problem = VaultCrypto.validatePassphrase(
+      passphrase,
+      personal: _personalHints(),
+    );
     if (problem != null) return AccountResult.fail(problem);
     try {
       final setup = await VaultCrypto.createVault(
@@ -208,7 +213,103 @@ class AccountService extends ChangeNotifier implements VaultKeySource {
     }
     _failedUnlocks = 0;
     _adoptKey(uid, key);
+    // A vault made with the older, weaker Argon2id settings is moved to the
+    // current ones now that the passphrase is in hand. Best effort and in the
+    // background: the user is already unlocked and never waits for it.
+    if (VaultCrypto.needsKdfUpgrade(bundle.params)) {
+      unawaited(
+        upgradeStoredKdf(
+          userId: uid,
+          passphrase: passphrase,
+          masterKey: key,
+          current: bundle,
+          persist: (next, previous) => _persistUpgradedBundle(uid, next, previous),
+        ),
+      );
+    }
     return const AccountResult.ok();
+  }
+
+  /// Replaces the stored key bundle only if it is still [previous] (matched by
+  /// its wrapped key, which is different for every wrapping), so an upgrade
+  /// can never overwrite a passphrase change made on another device.
+  Future<bool> _persistUpgradedBundle(
+    String uid,
+    KeyBundle next,
+    KeyBundle previous,
+  ) async {
+    final rows = await _client
+        .from('user_keys')
+        .update({
+          ...next.toRow(),
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        })
+        .eq('user_id', uid)
+        .eq('wrapped_master_key', previous.wrappedMasterKey)
+        .select('user_id');
+    if (rows.isEmpty) return false;
+    // Keep the in-memory copy in step, or a later lock/unlock in this session
+    // would try the old salt against the new wrapping.
+    if (userId == uid && _bundle?.wrappedMasterKey == previous.wrappedMasterKey) {
+      _bundle = next;
+    }
+    return true;
+  }
+
+  /// Makes a new 256-bit recovery key and returns it *without changing
+  /// anything stored*: the current recovery key keeps working until the caller
+  /// calls [PendingRecoveryKey.commit], which the screen does only after the
+  /// user confirms they saved the new one. Returns `null` when the vault is not
+  /// unlocked or a key could not be made.
+  Future<PendingRecoveryKey?> prepareRecoveryKeyReplacement() async {
+    final uid = userId;
+    final key = _masterKey;
+    final bundle = _bundle;
+    if (uid == null ||
+        key == null ||
+        bundle == null ||
+        _state != AccountState.unlocked) {
+      return null;
+    }
+    return PendingRecoveryKey.prepare(
+      userId: uid,
+      masterKey: key,
+      current: bundle,
+      persist: (next, previous) => _persistRecoveryWrap(uid, next, previous),
+    );
+  }
+
+  /// Replaces only the recovery copy, and only if it is still [previous]
+  /// (`null` = none stored). Touching just that column means this can never
+  /// undo a passphrase change made on another device.
+  Future<bool> _persistRecoveryWrap(
+    String uid,
+    String next,
+    String? previous,
+  ) async {
+    if (userId != uid) {
+      // Signed out or switched account since the key was made.
+      throw StateError('Session changed.');
+    }
+    final base = _client
+        .from('user_keys')
+        .update({
+          'recovery_wrapped_master_key': next,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        })
+        .eq('user_id', uid);
+    final rows = await (previous == null
+            ? base.isFilter('recovery_wrapped_master_key', null)
+            : base.eq('recovery_wrapped_master_key', previous))
+        .select('user_id');
+    if (rows.isEmpty) return false;
+    final current = _bundle;
+    if (userId == uid &&
+        current != null &&
+        current.recoveryWrappedMasterKey == previous) {
+      _bundle = current.copyWithRecovery(next);
+    }
+    return true;
   }
 
   Future<AccountResult> unlockWithRecoveryKey(String recoveryKey) async {
@@ -237,7 +338,10 @@ class AccountService extends ChangeNotifier implements VaultKeySource {
     if (uid == null || key == null || bundle == null) {
       return const AccountResult.fail('Unlock your vault first.');
     }
-    final problem = VaultCrypto.validatePassphrase(newPassphrase);
+    final problem = VaultCrypto.validatePassphrase(
+      newPassphrase,
+      personal: _personalHints(),
+    );
     if (problem != null) return AccountResult.fail(problem);
     try {
       final next = await VaultCrypto.changePassphrase(
@@ -258,6 +362,18 @@ class AccountService extends ChangeNotifier implements VaultKeySource {
   }
 
   // -- internals ------------------------------------------------------------
+
+  /// Words from this account's e-mail address that a passphrase should not
+  /// contain: the part before the `@`, and its pieces of 4+ characters.
+  List<String> _personalHints() {
+    final address = email;
+    if (address == null || address.isEmpty) return const [];
+    final local = address.split('@').first.toLowerCase();
+    return [
+      local,
+      ...local.split(RegExp(r'[._+\-]')).where((p) => p.length >= 4),
+    ];
+  }
 
   Future<void> _resolveVaultState(String uid) async {
     try {
