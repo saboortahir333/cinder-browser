@@ -76,6 +76,41 @@ class HistoryService {
     await _cloud.clearKind(_search);
   }
 
+  /// Deletes history and searches from [since] until now (everything when
+  /// null), locally and in the cloud. Returns how many records were removed.
+  ///
+  /// Signed in, older records are fetched first, so "last 7 days" really covers
+  /// everything from that week, not only what happened to be loaded.
+  Future<int> clearSince(DateTime? since) async {
+    await _cloud.load(_history, limit: maxEntries);
+    await _cloud.load(_search, limit: maxSearches);
+    if (since == null) {
+      final total = _cloud.values(_history).length + _cloud.values(_search).length;
+      await clearHistory();
+      return total;
+    }
+    return _removeSince(_history, 'last_visited_at', 'url', since, lowerCase: false) +
+        _removeSince(_search, 'searched_at', 'query_text', since, lowerCase: true);
+  }
+
+  int _removeSince(
+    String kind,
+    String timeKey,
+    String naturalKey,
+    DateTime since, {
+    required bool lowerCase,
+  }) {
+    var removed = 0;
+    for (final row in _cloud.values(kind)) {
+      final at = DateTime.tryParse(row[timeKey]?.toString() ?? '');
+      final natural = row[naturalKey]?.toString();
+      if (at == null || natural == null || at.isBefore(since)) continue;
+      _cloud.remove(kind, _cloud.idFor(kind, lowerCase ? natural.toLowerCase() : natural));
+      removed++;
+    }
+    return removed;
+  }
+
   List<Map<String, dynamic>> _sorted(String kind, String timeKey, int limit) {
     final rows = _cloud.values(kind).toList()
       ..sort(

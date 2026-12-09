@@ -25,7 +25,7 @@ Environment: Flutter 3.44.2 (stable), Dart 3.12.2, Windows x64.
 | --- | --- |
 | `flutter pub get` | Pass — resolved `http 1.6.0` / `collection 1.19.1` after they were declared directly. |
 | `flutter analyze` | Pass — **27 issues, 0 errors, 0 warnings** (down from 30). All remaining issues are `info`-level (`withOpacity` deprecations in `main.dart`, two style nits in `extension_service.dart`). |
-| `flutter test` | **Pass — 13/13** (2 widget tests, 11 unit tests). |
+| `flutter test` | **Pass — 1382 passed, 4 skipped** (widget, unit and local-server tests). |
 | `flutter build windows --release` | **Not run this session** (deferred by request). Last known state: failed to compile due to the `FilePicker` call signature; that call has since been rewritten, so a re-run is required before release. |
 
 
@@ -38,7 +38,7 @@ Environment: Flutter 3.44.2 (stable), Dart 3.12.2, Windows x64.
 - Appearance Settings (Themes, 4K Wallpapers).
 - C++ bridge for unpacking extensions to WebView2.
 - **Decomposition pass 1:** models, services and constants extracted out of `main.dart` into `lib/models/`, `lib/services/`, `lib/utils/`.
-- **Test suite green:** `flutter test` passes 13/13, including new unit tests for download file naming.
+- **Test suite green:** `flutter test` passes (1382 tests), including unit tests for download file naming.
 
 ### Incomplete / Not Started
 - **Extension Management UI:** The Flutter UI for installing/disabling extensions does not exist yet (only the C++ backend is ready).
@@ -84,7 +84,7 @@ Pass 1 is complete: models, services, constants and the download path helpers no
 - **Acceptance Criteria:**
   - Extracted widgets take data + callbacks as constructor parameters; no `State` object is passed wholesale.
   - `flutter analyze` reports **0 errors and 0 warnings** (info count must not increase).
-  - `flutter test` stays green at **13/13**.
+  - `flutter test` stays green (run it for the current count).
   - `flutter build windows --release` compiles successfully (still outstanding from the previous session).
   - No user-visible behaviour change: tabs, omnibox, downloads, appearance settings and the start page all still work.
 

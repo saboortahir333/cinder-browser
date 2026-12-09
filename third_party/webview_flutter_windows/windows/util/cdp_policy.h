@@ -39,6 +39,10 @@ constexpr std::string_view kAllowedCdpMethods[] = {
     "Storage.clearDataForOrigin",
     "Network.getCookies",
     "Network.deleteCookies",
+    // Clear browsing data (Ctrl+Shift+Delete): every cookie / the HTTP cache of
+    // this profile. Neither call reads anything back.
+    "Network.clearBrowserCookies",
+    "Network.clearBrowserCache",
     // Memory probe
     "Performance.enable",
     "Performance.disable",

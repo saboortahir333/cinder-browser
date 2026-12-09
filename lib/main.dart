@@ -103,6 +103,7 @@ import 'package:saboor_browser/ui/tabs/tab_search_dialog.dart';
 import 'package:saboor_browser/utils/tab_search.dart';
 import 'package:saboor_browser/ui/start/weather_card.dart';
 import 'package:saboor_browser/network/pq_http_client.dart';
+import 'package:saboor_browser/security/browsing_data.dart';
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust_adblock;
 
 Future<void> main(List<String> args) async {
@@ -1272,6 +1273,116 @@ class _BrowserShellState extends State<BrowserShell>
   /// [url]'s origin: a report is never shown against a different page.
   VisibleSecurityState? _securityStateFor(_BrowserTab tab, String url) =>
       TabSecurity.originOf(tab.url) == TabSecurity.originOf(url) ? tab.security.state : null;
+
+  /// "Clear browsing data" (Ctrl+Shift+Delete): history for a chosen time range,
+  /// and, for the whole profile, cookies and the cache. Asks first; the dialog
+  /// says what the range covers.
+  Future<void> _showClearBrowsingData() async {
+    final p = _palette;
+    var selection = const BrowsingDataSelection();
+    var range = ClearRange.allTime;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) {
+          Widget option(String title, String detail, bool value, ValueChanged<bool> onChanged) {
+            return CheckboxListTile(
+              value: value,
+              onChanged: (v) => setLocal(() => onChanged(v ?? false)),
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              activeColor: p.accent,
+              title: Text(title, style: TextStyle(color: p.ink, fontWeight: FontWeight.w600)),
+              subtitle: Text(detail, style: TextStyle(color: p.muted, fontSize: 12, height: 1.3)),
+            );
+          }
+
+          return AlertDialog(
+            backgroundColor: p.chrome,
+            surfaceTintColor: Colors.transparent,
+            title: Text('Clear browsing data',
+                style: TextStyle(color: p.ink, fontWeight: FontWeight.w700, fontSize: 17)),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text('Time range', style: TextStyle(color: p.muted)),
+                        const SizedBox(width: 12),
+                        DropdownButton<ClearRange>(
+                          value: range,
+                          dropdownColor: p.chrome,
+                          style: TextStyle(color: p.ink),
+                          items: [
+                            for (final r in ClearRange.values)
+                              DropdownMenuItem(value: r, child: Text(r.label)),
+                          ],
+                          onChanged: (r) => setLocal(() => range = r ?? range),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    option(
+                      'Browsing and search history',
+                      'Pages you visited and searches you made, for the time range above. '
+                          'Also removed from your synced copy when you are signed in.',
+                      selection.history,
+                      (v) => selection = selection.copyWith(history: v),
+                    ),
+                    option(
+                      'Cookies',
+                      'Signs you out of most sites. Always all sites, whatever the time range.',
+                      selection.cookies,
+                      (v) => selection = selection.copyWith(cookies: v),
+                    ),
+                    option(
+                      'Cached images and files',
+                      'Pages may load a little slower once. Always everything, whatever the time range.',
+                      selection.cache,
+                      (v) => selection = selection.copyWith(cache: v),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Bookmarks, passwords and settings are not touched. To clear one site’s '
+                      'storage, use the lock icon in the address bar.',
+                      style: TextStyle(color: p.muted, fontSize: 12, height: 1.35),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(autofocus: true, onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+              FilledButton(
+                onPressed: selection.isEmpty ? null : () => Navigator.pop(ctx, true),
+                child: const Text('Clear data'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (go != true || !mounted) return;
+    final result = await BrowsingData.run(
+      selection: selection,
+      range: range,
+      now: DateTime.now(),
+      clearHistory: HistoryService.instance.clearSince,
+      // Any open tab's own DevTools connection clears the profile's data.
+      engine: () async => await _activeTab?.devTools(),
+    );
+    if (!mounted) return;
+    if (result.cookies == true || result.cache == true) {
+      final tab = _activeTab;
+      if (tab != null && tab.url.isNotEmpty) unawaited(tab.controller.reload());
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result.summary())));
+  }
 
   /// "Clear cookies and site data": asks first, then clears this site only.
   Future<void> _confirmClearSiteData(_BrowserTab tab) async {
@@ -4361,9 +4472,13 @@ class _BrowserShellState extends State<BrowserShell>
     _pw?.tabClosed(tab.id);
     if (remember && !_isPrivate) _closedTabs.push(tab.toSnapshot());
     if (_tabs.isEmpty) {
+      // Like Chrome and Firefox: closing the last tab closes the window. The
+      // normal exit path runs, so "clear on exit" and cleanup still happen.
       setState(() => _activeTabIndex = 0);
       await tab.dispose();
-      await _createTab();
+      await ServicesBinding.instance.exitApplication(AppExitType.cancelable);
+      // The exit was cancelled (or has not happened): never leave an empty window.
+      if (mounted && _tabs.isEmpty) await _createTab();
       return;
     }
     if (index < _activeTabIndex) {
@@ -5534,6 +5649,10 @@ class _BrowserShellState extends State<BrowserShell>
       unawaited(_toggleBookmark());
       return KeyEventResult.handled;
     }
+    if (ctrl && shift && key == LogicalKeyboardKey.delete) {
+      unawaited(_showClearBrowsingData());
+      return KeyEventResult.handled;
+    }
     if (ctrl && key == LogicalKeyboardKey.keyH) {
       unawaited(_showHistoryDialog());
       return KeyEventResult.handled;
@@ -6388,6 +6507,7 @@ class _BrowserShellState extends State<BrowserShell>
       const MenuAction('bookmarks', Icons.bookmarks_outlined, 'Bookmarks', shortcut: 'Ctrl+M'),
       const MenuAction('history', Icons.history_rounded, 'History', shortcut: 'Ctrl+H'),
       const MenuAction('downloads', Icons.download_rounded, 'Downloads', shortcut: 'Ctrl+J'),
+      const MenuAction('clear-data', Icons.delete_sweep_outlined, 'Clear browsing data…', shortcut: 'Ctrl+Shift+Del'),
       if (_passwords != null) const MenuAction('passwords', Icons.key_rounded, 'Passwords'),
       const MenuSeparator(),
       const MenuAction('find', Icons.search_rounded, 'Find in page…', shortcut: 'Ctrl+F'),
@@ -6481,6 +6601,8 @@ class _BrowserShellState extends State<BrowserShell>
         await _showBookmarksDialog();
       case 'history':
         await _showHistoryDialog();
+      case 'clear-data':
+        await _showClearBrowsingData();
       case 'downloads':
         await _showDownloadsDialog();
       case 'passwords':
@@ -6536,6 +6658,8 @@ class _BrowserShellState extends State<BrowserShell>
     };
     final warnColor = connectionColor(view.kind);
     final identityColor = warnColor ?? _palette.muted;
+    // "Not secure" next to the lock, as other browsers show it.
+    final badgeText = connectionBadgeText(view, tab.url);
     return CompositedTransformTarget(
       link: _addressBarLayerLink,
       child: AnimatedBuilder(
@@ -6566,7 +6690,25 @@ class _BrowserShellState extends State<BrowserShell>
                           : _palette.hover.withValues(alpha: 0.5),
                       borderRadius: BorderRadius.circular(6),
                     ),
-                    child: Icon(identityIcon, size: 15, color: identityColor),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(identityIcon, size: 15, color: identityColor),
+                        // Hidden while typing so the address keeps its room.
+                        if (badgeText != null && !focused) ...[
+                          const SizedBox(width: 5),
+                          Text(
+                            badgeText,
+                            key: const ValueKey('connection-badge'),
+                            style: TextStyle(
+                              color: identityColor,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                     ),
                   ),

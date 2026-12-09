@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show InternetAddress;
 import 'dart:typed_data';
 
 /// What the engine says about the connection of the page in a tab, and how the
@@ -294,6 +295,37 @@ List<String> _issueReasons(List<String> issues) {
 }
 
 String _hostOf(String url) => Uri.tryParse(url)?.host ?? '';
+
+/// This machine itself: nothing travels over a network, so plain http there is
+/// not a security problem (developers run sites this way).
+bool _isLoopbackHost(String host) {
+  final h = host.toLowerCase();
+  if (h == 'localhost' || h.endsWith('.localhost')) return true;
+  return InternetAddress.tryParse(h)?.isLoopback ?? false;
+}
+
+/// The short word shown next to the lock for a weak connection, like the
+/// "Not secure" label other browsers put in the address bar. Null when there is
+/// nothing to warn about (a secure page, a Cinder page, a page on this machine).
+///
+/// Plain http on a LAN address still gets the label: others on that network
+/// can read it.
+String? connectionBadgeText(ConnectionView view, String url) {
+  switch (view.kind) {
+    case ConnectionKind.insecureHttp:
+      return _isLoopbackHost(_hostOf(url)) ? null : 'Not secure';
+    case ConnectionKind.certificateError:
+      return 'Not secure';
+    case ConnectionKind.notFullySecure:
+      return 'Not fully secure';
+    case ConnectionKind.secure:
+    case ConnectionKind.checking:
+    case ConnectionKind.unverified:
+    case ConnectionKind.internal:
+    case ConnectionKind.none:
+      return null;
+  }
+}
 
 /// Decides what the lock icon and the panel say.
 ///
