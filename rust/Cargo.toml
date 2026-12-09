@@ -11,5 +11,20 @@ flutter_rust_bridge = "=2.13.0"
 
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 
+# Cinder's own HTTPS (sync, updates, filter lists): a TLS client that offers the
+# hybrid post-quantum key exchange X25519MLKEM768 (ML-KEM, FIPS 203) first.
+# `aws-lc-rs` is rustls' crypto library with ML-KEM; `prebuilt-nasm` lets it
+# build on Windows without installing NASM.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+rustls-platform-verifier = "0.6"
+httparse = "1"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

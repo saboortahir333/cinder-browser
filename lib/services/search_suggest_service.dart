@@ -1,8 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:saboor_browser/browser/search_engines.dart';
+import 'package:saboor_browser/network/native_https.dart';
 
 /// Live search suggestions from the user's own search engine, as Chrome and
 /// Firefox show while you type.
@@ -12,9 +11,13 @@ import 'package:saboor_browser/browser/search_engines.dart';
 /// windows, never sent for text that looks like an address, and only sent
 /// after a short pause in typing.
 class SearchSuggestService {
-  SearchSuggestService({HttpClient? client}) : _client = client;
+  /// [send] is how the request goes out; tests pass a fake. By default it is
+  /// [SecureNetwork], whose TLS offers the post-quantum key exchange (ML-KEM),
+  /// which matters here because the request carries what the user is typing.
+  SearchSuggestService({Future<NativeHttpsResponse> Function(NativeHttpsRequest)? send})
+      : _send = send;
 
-  final HttpClient? _client;
+  final Future<NativeHttpsResponse> Function(NativeHttpsRequest)? _send;
   final Map<String, List<String>> _cache = {};
   int _generation = 0;
 
@@ -51,31 +54,28 @@ class SearchSuggestService {
     final uri = engine.suggestUri(query);
     if (uri == null) return const [];
     final gen = ++_generation;
-    final client = _client ?? HttpClient();
-    client.connectionTimeout = const Duration(seconds: 2);
     try {
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 2));
-      req.headers.set('User-Agent', 'CinderBrowser');
-      req.headers.set('Accept', 'application/json');
-      final res = await req.close().timeout(const Duration(seconds: 3));
-      if (res.statusCode != 200) {
-        await res.drain<void>();
-        return const [];
-      }
-      final bytes = <int>[];
-      await for (final chunk in res) {
-        bytes.addAll(chunk);
-        if (bytes.length > maxBytes) return const [];
-      }
+      final send = _send ?? SecureNetwork.instance.send;
+      final res = await send(NativeHttpsRequest(
+        url: uri.toString(),
+        headers: const [
+          ('User-Agent', 'CinderBrowser'),
+          ('Accept', 'application/json'),
+        ],
+        timeout: const Duration(seconds: 3),
+        maxResponseBytes: maxBytes,
+        // Opportunistic: an engine without ML-KEM still answers (over a
+        // classical key exchange) instead of the suggestions silently vanishing.
+        tls13Only: false,
+      ));
+      if (res.status != 200) return const [];
       if (gen != _generation) return const [];
-      final list = parse(utf8.decode(bytes, allowMalformed: true));
+      final list = parse(utf8.decode(res.body, allowMalformed: true));
       if (_cache.length > 200) _cache.clear();
       _cache[key] = list;
       return list;
     } catch (_) {
       return const [];
-    } finally {
-      if (_client == null) client.close(force: true);
     }
   }
 

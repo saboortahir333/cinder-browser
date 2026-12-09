@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:saboor_browser/network/native_https.dart';
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust;
 
 /// Downloads, caches and loads the filter lists used for tracker/ad blocking
@@ -13,11 +14,15 @@ import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust;
 ///   GPL; URLhaus is CC0). A tiny built-in list keeps blocking working offline.
 /// * Fetching a list reveals only "a Cinder user downloaded this public file".
 class FilterLists {
-  FilterLists({HttpClient? http, Directory? cacheDir})
-      : _http = http,
+  /// [send] is how a download goes out; tests pass a fake. By default it is
+  /// [SecureNetwork], whose TLS offers the post-quantum key exchange (ML-KEM).
+  FilterLists({
+    Future<NativeHttpsResponse> Function(NativeHttpsRequest)? send,
+    Directory? cacheDir,
+  })  : _send = send,
         _cacheDir = cacheDir;
 
-  final HttpClient? _http;
+  final Future<NativeHttpsResponse> Function(NativeHttpsRequest)? _send;
   final Directory? _cacheDir;
 
   static const Duration maxAge = Duration(days: 7);
@@ -99,24 +104,22 @@ class FilterLists {
   Future<String?> _download(String url) async {
     final u = Uri.parse(url);
     if (u.scheme != 'https') return null;
-    final client = _http ?? HttpClient();
-    client.connectionTimeout = const Duration(seconds: 15);
+    final send = _send ?? SecureNetwork.instance.send;
     try {
-      final req = await client.getUrl(u);
-      req.headers.set('User-Agent', 'CinderBrowser-FilterUpdate');
-      final res = await req.close().timeout(const Duration(seconds: 60));
-      if (res.statusCode != 200) {
-        await res.drain<void>();
-        return null;
-      }
-      final bytes = <int>[];
-      await for (final chunk in res) {
-        bytes.addAll(chunk);
-        if (bytes.length > maxBytes) return null;
-      }
-      return utf8.decode(bytes, allowMalformed: true);
-    } finally {
-      if (_http == null) client.close();
+      final res = await send(NativeHttpsRequest(
+        url: u.toString(),
+        headers: const [('User-Agent', 'CinderBrowser-FilterUpdate')],
+        timeout: const Duration(seconds: 90),
+        maxResponseBytes: maxBytes,
+        // Public files: servers that only speak TLS 1.2 stay reachable.
+        tls13Only: false,
+      ));
+      if (res.status != 200) return null;
+      return utf8.decode(res.body, allowMalformed: true);
+    } on NativeHttpsException {
+      // Too large, certificate problem, blocked address, timeout: keep the
+      // cached copy and try again later.
+      return null;
     }
   }
 

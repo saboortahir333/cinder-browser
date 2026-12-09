@@ -1,8 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:saboor_browser/extensions/web_store.dart' show WebStoreClient;
+import 'package:saboor_browser/network/native_https.dart';
 import 'package:saboor_browser/utils/app_info.dart';
 
 class UpdateInfo {
@@ -17,36 +16,38 @@ class UpdateInfo {
 /// compromised response can at worst show a link to this project's own
 /// releases page (the URL is validated).
 class UpdateService {
-  const UpdateService({HttpClient Function()? httpFactory}) : _factory = httpFactory;
-  final HttpClient Function()? _factory;
+  /// [send] is how the request goes out; tests pass a fake. By default it is
+  /// [SecureNetwork], whose TLS offers the post-quantum key exchange (ML-KEM).
+  const UpdateService({Future<NativeHttpsResponse> Function(NativeHttpsRequest)? send})
+      : _send = send;
+  final Future<NativeHttpsResponse> Function(NativeHttpsRequest)? _send;
 
   static final Uri _api = Uri.parse(
     'https://api.github.com/repos/$kRepoOwner/$kRepoName/releases/latest',
   );
 
+  static const int maxBodyBytes = 512 * 1024;
+
   /// Returns the newer release, or null when up to date / unreachable.
   Future<UpdateInfo?> check() async {
-    final client = (_factory ?? HttpClient.new)()
-      ..connectionTimeout = const Duration(seconds: 8)
-      ..userAgent = 'Cinder/$kAppVersion';
     try {
-      final req = await client.getUrl(_api).timeout(const Duration(seconds: 10));
-      req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
-      final res = await req.close().timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) {
-        await res.drain<void>();
-        return null;
-      }
-      final body = await res
-          .transform(utf8.decoder)
-          .join()
-          .timeout(const Duration(seconds: 10));
-      if (body.length > 512 * 1024) return null;
-      return parse(body);
+      final send = _send ?? SecureNetwork.instance.send;
+      final res = await send(NativeHttpsRequest(
+        url: _api.toString(),
+        headers: const [
+          ('Accept', 'application/vnd.github+json'),
+          ('User-Agent', 'Cinder/$kAppVersion'),
+        ],
+        timeout: const Duration(seconds: 15),
+        maxResponseBytes: maxBodyBytes,
+        // GitHub's TLS 1.3 endpoint supports the hybrid key exchange. Older
+        // servers stay reachable: the update note carries no secret.
+        tls13Only: false,
+      ));
+      if (res.status != 200) return null;
+      return parse(utf8.decode(res.body, allowMalformed: true));
     } catch (_) {
       return null;
-    } finally {
-      client.close(force: true);
     }
   }
 

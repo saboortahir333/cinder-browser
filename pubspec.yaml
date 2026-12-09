@@ -46,6 +46,8 @@ dependencies:
   cryptography: ^2.9.0
   crypto: ^3.0.8
   ffi: ^2.2.0
+  # PqHttpClient (lib/network) implements http.BaseClient so Supabase can use it.
+  http: ^1.2.2
   archive: ^4.7.1
   url_launcher: ^6.3.3
 

@@ -1,0 +1,56 @@
+# TEMPORARY. Delete this file once rust/Cargo.lock has been committed.
+#
+# The post-quantum TLS client added new Rust dependencies (rustls, aws-lc-rs,
+# ...). The PC this was written on has no Rust toolchain, so the lock file could
+# not be updated there, and the normal CI job runs `cargo test --locked`.
+# This job, on the `pq-tls` and `main` branches (only when rust/ changes):
+#   1. resolves the new dependencies (existing entries in Cargo.lock keep their
+#      versions; only new ones are added),
+#   2. runs the Rust tests, including the ML-KEM handshake tests,
+#   3. runs the same supply-chain checks as ci.yml,
+#   4. commits the updated rust/Cargo.lock back to the branch.
+name: PQ lock (temporary)
+
+on:
+  push:
+    branches: [pq-tls, main]
+    paths: ['rust/**', '.github/workflows/pq-lock.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  lock-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve new dependencies (keeps existing locked versions)
+        run: cargo fetch
+
+      - name: Rust tests (includes the ML-KEM handshake tests)
+        run: cargo test
+
+      - name: Supply-chain checks
+        run: |
+          cargo install --locked cargo-audit cargo-deny
+          cargo audit
+          cargo deny check
+
+      - name: Commit the updated Cargo.lock
+        working-directory: .
+        run: |
+          if git diff --quiet -- rust/Cargo.lock; then
+            echo "Cargo.lock is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add rust/Cargo.lock
+          git commit -m "Update Cargo.lock for the post-quantum TLS client"
+          git push

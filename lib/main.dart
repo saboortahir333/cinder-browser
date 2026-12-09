@@ -102,6 +102,7 @@ import 'package:saboor_browser/ui/profiles/profile_switcher.dart';
 import 'package:saboor_browser/ui/tabs/tab_search_dialog.dart';
 import 'package:saboor_browser/utils/tab_search.dart';
 import 'package:saboor_browser/ui/start/weather_card.dart';
+import 'package:saboor_browser/network/pq_http_client.dart';
 import 'package:saboor_browser/src/rust/api/adblock_engine.dart' as rust_adblock;
 
 Future<void> main(List<String> args) async {
@@ -117,6 +118,9 @@ Future<void> main(List<String> args) async {
   await Supabase.initialize(
     url: supabaseUrl,
     publishableKey: supabaseAnonKey,
+    // Sign-in, sync and storage requests use Cinder's own TLS client, which
+    // offers the post-quantum key exchange X25519MLKEM768 (ML-KEM) first.
+    httpClient: PqHttpClient(),
     authOptions: FlutterAuthClientOptions(
       // The session (refresh token) lives in the OS secret store, never in a
       // plaintext preferences file. Private windows never persist a session.

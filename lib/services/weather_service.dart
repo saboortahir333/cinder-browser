@@ -1,10 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
+import 'package:saboor_browser/network/native_https.dart';
 import 'package:saboor_browser/services/prefs_store.dart';
 
 /// Where the weather is for. Only the rounded coordinates ever leave the
@@ -435,29 +434,25 @@ class WeatherService extends ChangeNotifier {
         (uri.host != forecastHost && uri.host != geocodeHost)) {
       return null;
     }
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 6)
-      ..autoUncompress = true;
+    // Through SecureNetwork, whose TLS offers the post-quantum key exchange
+    // (ML-KEM). The request carries a typed city name or rounded coordinates.
     try {
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 6));
-      req.followRedirects = false;
-      req.headers.set('Accept', 'application/json');
-      req.headers.set('User-Agent', 'CinderBrowser');
-      final res = await req.close().timeout(const Duration(seconds: 8));
-      if (res.statusCode != 200) {
-        await res.drain<void>();
-        return null;
-      }
-      final out = BytesBuilder(copy: false);
-      await for (final chunk in res) {
-        out.add(chunk);
-        if (out.length > 64 * 1024) return null;
-      }
-      return jsonDecode(utf8.decode(out.takeBytes()));
+      final res = await SecureNetwork.instance.send(NativeHttpsRequest(
+        url: uri.toString(),
+        headers: const [
+          ('Accept', 'application/json'),
+          ('User-Agent', 'CinderBrowser'),
+        ],
+        timeout: const Duration(seconds: 10),
+        maxResponseBytes: 64 * 1024,
+        // Open-Meteo is reachable over TLS 1.3, but an older server must not
+        // make the card disappear.
+        tls13Only: false,
+      ));
+      if (res.status != 200) return null;
+      return jsonDecode(utf8.decode(res.body));
     } catch (_) {
       return null;
-    } finally {
-      client.close(force: true);
     }
   }
 }
