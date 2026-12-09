@@ -5328,7 +5328,18 @@ class _BrowserShellState extends State<BrowserShell>
     final tab = _activeTab;
     if (tab == null || !tab.isInitialized) return;
     if (_devToolsPort == 0) {
-      _showBlocked(kDevToolsOffMessage);
+      // No debugging port (the default, so nothing on this PC can reach the
+      // browser): the engine's own DevTools window needs none. Docked mode
+      // needs the opt-in port.
+      if (tab.url.isEmpty || tab.url == 'about:blank') {
+        _showBlocked(kDevToolsNeedsPageMessage);
+        return;
+      }
+      try {
+        await tab.controller.openDevTools();
+      } catch (_) {
+        if (mounted) _showBlocked(kDevToolsOffMessage);
+      }
       return;
     }
     setState(() {
