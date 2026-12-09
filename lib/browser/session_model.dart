@@ -80,7 +80,11 @@ class TabGroupSnapshot {
   final String name;
   final int colorIndex;
 
-  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'color': colorIndex};
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'color': colorIndex,
+  };
 
   static TabGroupSnapshot? tryFromJson(Object? raw) {
     if (raw is! Map) return null;
@@ -149,7 +153,11 @@ class SessionSnapshot {
     ];
     final active = json['active'];
     final index = active is int ? active.clamp(0, cleanedTabs.length - 1) : 0;
-    return SessionSnapshot(tabs: cleanedTabs, activeIndex: index, groups: groups);
+    return SessionSnapshot(
+      tabs: cleanedTabs,
+      activeIndex: index,
+      groups: groups,
+    );
   }
 }
 
@@ -172,6 +180,15 @@ class ClosedTabStack {
   }
 
   TabSnapshot? pop() => _items.isEmpty ? null : _items.removeLast();
+
+  /// Removes exactly [tab] (by identity, so two closed copies of one page stay
+  /// distinct) and reports whether it was still there.
+  bool take(TabSnapshot tab) {
+    final index = _items.indexWhere((t) => identical(t, tab));
+    if (index < 0) return false;
+    _items.removeAt(index);
+    return true;
+  }
 
   void clear() => _items.clear();
 }

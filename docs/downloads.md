@@ -19,8 +19,9 @@ How a download starts in Cinder, and the bug that used to stop many of them.
 ## The Downloads window
 
 `lib/ui/downloads/downloads_window.dart` (Ctrl+J, or **Downloads** in the menu).
-A frosted-glass panel (one live blur of the page behind it, a tinted gradient
-and a hairline edge; high-contrast themes stay solid) with:
+A glass-look panel (the shared `ScreenFrame` that History and Bookmarks use too:
+a nearly opaque tinted gradient, a faint accent glow and a hairline edge, with no
+backdrop blur; high-contrast themes stay solid) with:
 
 * a live summary ("2 downloading · 5.2 MB/s"), progress bars with size, speed
   and time left, and a per-file kind icon;

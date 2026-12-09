@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
 import 'package:saboor_browser/services/weather_service.dart';
+import 'package:saboor_browser/ui/start/cards/home_card.dart';
 import 'package:saboor_browser/ui/start/start_widgets.dart';
 
 const double kWeatherCardWidth = 236;
@@ -51,7 +52,8 @@ class WeatherCard extends StatefulWidget {
 }
 
 class _WeatherCardState extends State<WeatherCard> {
-  late final WeatherService _service = widget.service ?? WeatherService.instance;
+  late final WeatherService _service =
+      widget.service ?? WeatherService.instance;
   Timer? _timer;
 
   @override
@@ -106,87 +108,45 @@ class _WeatherCardState extends State<WeatherCard> {
                   '${f ? 'Fahrenheit' : 'Celsius'}, ${snap.condition.label}, '
                   'high ${formatTemperature(snap.highC, fahrenheit: f)}, '
                   'low ${formatTemperature(snap.lowC, fahrenheit: f)}';
-        return Semantics(
-          container: true,
-          label: summary,
-          child: SizedBox(
-            width: kWeatherCardWidth,
-            child: FrostedSurface(
-              radius: 22,
-              tint: const Color(0xCC15151B),
-              borderColor: const Color(0x2EFFFFFF),
-              padding: const EdgeInsets.fromLTRB(18, 12, 8, 18),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          _service.location.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xCCFFFFFF),
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                      PopupMenuButton<_WeatherMenu>(
-                        tooltip: 'Weather options',
-                        icon: const Icon(
-                          Icons.more_horiz_rounded,
-                          color: Color(0xCCFFFFFF),
-                          size: 20,
-                        ),
-                        splashRadius: 18,
-                        padding: EdgeInsets.zero,
-                        position: PopupMenuPosition.under,
-                        onSelected: (item) => unawaited(_onMenu(item)),
-                        itemBuilder: (context) => [
-                          const PopupMenuItem(
-                            value: _WeatherMenu.city,
-                            child: _MenuRow(Icons.place_outlined, 'Change city…'),
-                          ),
-                          PopupMenuItem(
-                            value: _WeatherMenu.units,
-                            child: _MenuRow(
-                              Icons.thermostat_rounded,
-                              f ? 'Show in °C' : 'Show in °F',
-                            ),
-                          ),
-                          const PopupMenuItem(
-                            value: _WeatherMenu.refresh,
-                            child: _MenuRow(Icons.refresh_rounded, 'Refresh'),
-                          ),
-                          const PopupMenuItem(
-                            value: _WeatherMenu.hide,
-                            child: _MenuRow(
-                              Icons.visibility_off_outlined,
-                              'Hide weather',
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Padding(
-                    padding: const EdgeInsets.only(right: 10),
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 240),
-                      switchInCurve: Curves.easeOutCubic,
-                      child: KeyedSubtree(
-                        key: ValueKey(
-                          '${_service.location.name}|${snap != null}|${_service.status.name}',
-                        ),
-                        child: body,
-                      ),
-                    ),
-                  ),
-                ],
+        // The shared card frame: the city is the title and the weather's own
+        // actions fill the ⋯ menu, ending with "Hide weather".
+        return HomeCard(
+          title: _service.location.name,
+          width: kWeatherCardWidth,
+          semanticLabel: summary,
+          menuTooltip: 'Weather options',
+          actions: [
+            HomeCardAction(
+              label: 'Change city…',
+              icon: Icons.place_outlined,
+              onSelected: () => unawaited(_onMenu(_WeatherMenu.city)),
+            ),
+            HomeCardAction(
+              label: f ? 'Show in °C' : 'Show in °F',
+              icon: Icons.thermostat_rounded,
+              onSelected: () => unawaited(_onMenu(_WeatherMenu.units)),
+            ),
+            HomeCardAction(
+              label: 'Refresh',
+              icon: Icons.refresh_rounded,
+              onSelected: () => unawaited(_onMenu(_WeatherMenu.refresh)),
+            ),
+            HomeCardAction(
+              label: 'Hide weather',
+              icon: Icons.visibility_off_outlined,
+              onSelected: () => unawaited(_onMenu(_WeatherMenu.hide)),
+            ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.only(right: 10),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 240),
+              switchInCurve: Curves.easeOutCubic,
+              child: KeyedSubtree(
+                key: ValueKey(
+                  '${_service.location.name}|${snap != null}|${_service.status.name}',
+                ),
+                child: body,
               ),
             ),
           ),
@@ -194,21 +154,6 @@ class _WeatherCardState extends State<WeatherCard> {
       },
     );
   }
-}
-
-class _MenuRow extends StatelessWidget {
-  const _MenuRow(this.icon, this.label);
-  final IconData icon;
-  final String label;
-
-  @override
-  Widget build(BuildContext context) => Row(
-    children: [
-      Icon(icon, size: 18),
-      const SizedBox(width: 12),
-      Text(label),
-    ],
-  );
 }
 
 class _Reading extends StatelessWidget {
@@ -505,7 +450,10 @@ class _CityDialogState extends State<_CityDialog> {
             else if (_searched && _results.isEmpty)
               Padding(
                 padding: const EdgeInsets.all(14),
-                child: Text('No matching city found.', style: TextStyle(color: muted)),
+                child: Text(
+                  'No matching city found.',
+                  style: TextStyle(color: muted),
+                ),
               )
             else
               ConstrainedBox(

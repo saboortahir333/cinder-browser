@@ -54,6 +54,45 @@ void main() {
       expect(ProfilePaths.namedProfileDir('../evil', r'C:\x'), isNull);
     });
 
+    test('engine folder follows %LOCALAPPDATA% for default and named profiles', () {
+      // The default profile's folder is the plugin's own default, built from
+      // the given local-app-data root, so a D: root keeps it on D:.
+      expect(
+        ProfilePaths.engineDataDir(
+          profileId: 'default',
+          localAppData: r'D:\saboor_browser_data\Local',
+          exeStem: 'saboor_browser',
+        ),
+        r'D:\saboor_browser_data\Local\flutter_webview_windows\saboor_browser',
+      );
+      expect(
+        ProfilePaths.engineDataDir(
+          profileId: 'work',
+          localAppData: r'D:\saboor_browser_data\Local',
+          exeStem: 'saboor_browser',
+        ),
+        r'D:\saboor_browser_data\Local\Cinder\Profiles\work\WebView2',
+      );
+      // An odd program name must never produce a path.
+      expect(
+        ProfilePaths.engineDataDir(
+          profileId: 'default',
+          localAppData: r'D:\x',
+          exeStem: '..',
+        ),
+        isNull,
+      );
+      // What the code hands to the engine is also what "clear website logins
+      // on exit" may delete.
+      expect(
+        ProfilePaths.isEngineDataDir(
+          r'D:\saboor_browser_data\Local\flutter_webview_windows\saboor_browser',
+          r'D:\saboor_browser_data\Local',
+        ),
+        isTrue,
+      );
+    });
+
     test('private dir names are unique and match the strict pattern', () {
       final a = ProfilePaths.newPrivateDirName();
       final b = ProfilePaths.newPrivateDirName();

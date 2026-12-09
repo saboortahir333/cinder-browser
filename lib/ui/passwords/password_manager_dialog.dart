@@ -17,6 +17,7 @@ import 'package:saboor_browser/security/user_verifier.dart';
 import 'package:saboor_browser/services/account_service.dart';
 import 'package:saboor_browser/services/app_services.dart';
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
+import 'package:saboor_browser/ui/chrome/cinder_menu.dart';
 import 'package:saboor_browser/ui/passwords/password_widgets.dart';
 
 /// Opens the password manager. [initialQuery] pre-fills the search box (the
@@ -250,10 +251,10 @@ class _PasswordManagerDialogState extends State<_PasswordManagerDialog> {
                       Expanded(
                         child: Text('Passwords', style: Theme.of(context).textTheme.titleLarge?.copyWith(color: p.ink)),
                       ),
-                      PopupMenuButton<String>(
+                      CinderMenuButton<String>(
                         tooltip: 'More',
+                        palette: p,
                         icon: Icon(Icons.more_vert_rounded, color: p.ink),
-                        color: p.chrome,
                         onSelected: (v) {
                           switch (v) {
                             case 'import':
@@ -266,12 +267,12 @@ class _PasswordManagerDialogState extends State<_PasswordManagerDialog> {
                               unawaited(_settings());
                           }
                         },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: 'import', child: Text('Import passwords…')),
-                          PopupMenuItem(value: 'export', child: Text('Export passwords…')),
-                          PopupMenuItem(value: 'generate', child: Text('Password generator')),
-                          PopupMenuDivider(),
-                          PopupMenuItem(value: 'settings', child: Text('Settings')),
+                        entries: () => const [
+                          CinderMenuItem(value: 'import', icon: Icons.file_upload_outlined, label: 'Import passwords…'),
+                          CinderMenuItem(value: 'export', icon: Icons.file_download_outlined, label: 'Export passwords…'),
+                          CinderMenuItem(value: 'generate', icon: Icons.password_rounded, label: 'Password generator'),
+                          CinderMenuDivider(),
+                          CinderMenuItem(value: 'settings', icon: Icons.settings_outlined, label: 'Settings'),
                         ],
                       ),
                       IconButton(

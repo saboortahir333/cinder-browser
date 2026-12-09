@@ -10,9 +10,17 @@ import 'package:saboor_browser/ui/brand/ash_mascot.dart';
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
 import 'package:saboor_browser/ui/site_permissions_ui.dart' show permissionIcon, hostLabel;
 
+/// Destructive item colour on the dark glass menu (readable on its hover tint too).
+const Color kGlassDestructive = Color(0xFFFFA8A0);
+
 /// Surface colour of popover panels: one step above the toolbar.
 Color panelColor(BrowserPalette p) =>
     p.isDark ? Color.lerp(p.chrome, Colors.white, 0.05)! : Color.lerp(p.chrome, Colors.white, 0.65)!;
+
+/// Text/icon colour of a destructive menu item (delete, remove): a deep red on
+/// light themes and a lighter red on dark ones, both readable on [panelColor].
+Color destructiveColor(BrowserPalette p) =>
+    p.isDark ? const Color(0xFFFF8A80) : const Color(0xFFB42318);
 
 /// Gradient used on the "on guard" and promo cards. Always dark enough for
 /// white text (checked for every theme in the tests).
@@ -64,7 +72,7 @@ Future<T?> showAnchoredPanel<T>(
                 scopesRoute: true,
                 explicitChildNodes: true,
                 label: label,
-                child: _PanelSurface(palette: palette, child: Builder(builder: builder)),
+                child: PanelSurface(palette: palette, child: Builder(builder: builder)),
               ),
             ),
           ),
@@ -85,15 +93,43 @@ Future<T?> showAnchoredPanel<T>(
   );
 }
 
-class _PanelSurface extends StatelessWidget {
-  const _PanelSurface({required this.palette, required this.child});
+/// The rounded surface of a popover panel or menu.
+///
+/// [glass] is the dark translucent look used over wallpaper cards: a fixed dark
+/// gradient with a hairline white border. No backdrop blur (see
+/// docs/performance.md); the fill is 95 % opaque, which reads the same.
+class PanelSurface extends StatelessWidget {
+  const PanelSurface({super.key, required this.palette, required this.child, this.glass = false});
 
   final BrowserPalette palette;
   final Widget child;
+  final bool glass;
 
   @override
   Widget build(BuildContext context) {
     final p = palette;
+    if (glass) {
+      return Material(
+        color: const Color(0xF2181820),
+        elevation: 8,
+        shadowColor: Colors.black.withValues(alpha: 0.6),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+        ),
+        child: DecoratedBox(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xF2202028), Color(0xF2181820)],
+            ),
+          ),
+          child: SingleChildScrollView(child: child),
+        ),
+      );
+    }
     return Material(
       color: panelColor(p),
       // Rounded-rectangle shadow only (cheap); the costly case is a concave path.
@@ -124,11 +160,27 @@ class PanelRow extends StatefulWidget {
     this.indented = false,
     this.autofocus = false,
     this.semanticsLabel,
+    this.destructive = false,
+    this.checked,
+    this.glass = false,
+    this.leading,
   });
 
   final BrowserPalette palette;
   final String label;
   final VoidCallback? onTap;
+
+  /// Shown in place of [icon] (for example an extension's own icon).
+  final Widget? leading;
+
+  /// Delete/remove style: the label and icon use [destructiveColor].
+  final bool destructive;
+
+  /// Non-null on a check item: a check mark shows at the right when true.
+  final bool? checked;
+
+  /// Light text and a white hover tint, for the dark glass surface.
+  final bool glass;
   final IconData? icon;
   final String? shortcut;
   final String? value;
@@ -154,9 +206,16 @@ class _PanelRowState extends State<PanelRow> {
     final enabled = widget.onTap != null;
     final highlighted = enabled && (_hover || _focus);
     final trailing = widget.shortcut ?? widget.value;
+    final glass = widget.glass;
+    final ink = glass ? const Color(0xF2FFFFFF) : p.ink;
+    final muted = glass ? const Color(0xB3FFFFFF) : p.muted;
+    final fg = !enabled
+        ? muted
+        : (widget.destructive ? (glass ? kGlassDestructive : destructiveColor(p)) : ink);
     return Semantics(
       button: true,
       enabled: enabled,
+      checked: widget.checked,
       expanded: widget.expanded,
       label: widget.semanticsLabel ?? (trailing == null ? widget.label : '${widget.label}, $trailing'),
       excludeSemantics: true,
@@ -180,15 +239,21 @@ class _PanelRowState extends State<PanelRow> {
             margin: EdgeInsets.only(left: widget.indented ? 22 : 6, right: 6),
             padding: const EdgeInsets.symmetric(horizontal: 10),
             decoration: BoxDecoration(
-              color: highlighted ? p.hover : Colors.transparent,
+              color: highlighted ? (glass ? Colors.white.withValues(alpha: 0.14) : p.hover) : Colors.transparent,
               borderRadius: BorderRadius.circular(8),
               // Always the same width so focusing never shifts the content.
-              border: Border.all(color: _focus ? p.accent : Colors.transparent, width: 2),
+              border: Border.all(
+                color: _focus ? (glass ? Colors.white : p.accent) : Colors.transparent,
+                width: 2,
+              ),
             ),
             child: Row(
               children: [
-                if (widget.icon != null) ...[
-                  Icon(widget.icon, size: 18, color: enabled ? p.ink : p.muted),
+                if (widget.leading != null) ...[
+                  widget.leading!,
+                  const SizedBox(width: 12),
+                ] else if (widget.icon != null) ...[
+                  Icon(widget.icon, size: 18, color: fg),
                   const SizedBox(width: 12),
                 ],
                 Expanded(
@@ -197,7 +262,7 @@ class _PanelRowState extends State<PanelRow> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: enabled ? p.ink : p.muted,
+                      color: fg,
                       fontSize: 13.5,
                       fontWeight: FontWeight.w500,
                     ),
@@ -206,7 +271,12 @@ class _PanelRowState extends State<PanelRow> {
                 if (trailing != null)
                   Padding(
                     padding: const EdgeInsets.only(left: 12),
-                    child: Text(trailing, style: TextStyle(color: p.muted, fontSize: 12)),
+                    child: Text(trailing, style: TextStyle(color: muted, fontSize: 12)),
+                  ),
+                if (widget.checked == true)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8),
+                    child: Icon(Icons.check_rounded, size: 18, color: glass ? Colors.white : p.accent),
                   ),
                 if (widget.chevron)
                   Padding(
@@ -214,7 +284,7 @@ class _PanelRowState extends State<PanelRow> {
                     child: Icon(
                       widget.expanded == true ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
                       size: 18,
-                      color: p.muted,
+                      color: muted,
                     ),
                   ),
               ],

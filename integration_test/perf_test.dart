@@ -3,6 +3,7 @@ import 'dart:developer' show Timeline;
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -109,6 +110,43 @@ void main() {
         for (var j = 0; j < 5; j++) {
           if (j == 0) mark('menu-close');
           phase = 'menu-close';
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+      // The home page's menus: a right-click menu on the page, then Customize
+      // (the glass menu). The last new tab above is a home page.
+      for (var i = 0; i < 3; i++) {
+        await timed('open-context-menu', () async {
+          await tester.tapAt(
+            const Offset(40, 400),
+            buttons: kSecondaryMouseButton,
+          );
+          await tester.pump(const Duration(milliseconds: 16));
+        });
+        for (var j = 0; j < 8; j++) {
+          if (j == 0) mark('context-menu-open');
+          phase = 'context-menu-open';
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        // A tap outside a menu closes it (key events are not mapped on the Windows
+        // integration binding). The context menu opened at the left, so tap right.
+        await tester.tapAt(const Offset(700, 200));
+        for (var j = 0; j < 4; j++) {
+          phase = 'context-menu-close';
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await timed('open-customize', () async {
+          await tester.tap(find.text('Customize'));
+          await tester.pump(const Duration(milliseconds: 16));
+        });
+        for (var j = 0; j < 8; j++) {
+          if (j == 0) mark('customize-open');
+          phase = 'customize-open';
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.tapAt(const Offset(300, 200));
+        for (var j = 0; j < 4; j++) {
+          phase = 'customize-close';
           await tester.pump(const Duration(milliseconds: 100));
         }
       }

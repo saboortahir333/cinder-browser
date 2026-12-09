@@ -388,7 +388,7 @@ class UrlBarFrame extends StatelessWidget {
       height: height,
       decoration: BoxDecoration(
         color: focused ? p.fieldFocused : p.field,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(18),
         border: Border.all(
           color: focused ? p.accent : Colors.transparent,
           width: 2,

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
@@ -7,9 +6,10 @@ import 'package:flutter/services.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
 import 'package:saboor_browser/models/download_item.dart';
+import 'package:saboor_browser/ui/chrome/screen_widgets.dart';
 import 'package:saboor_browser/utils/download_format.dart';
 
-/// Opens the Downloads window: a frosted-glass panel over the page with live
+/// Opens the Downloads window: a glass-look panel over the page with live
 /// progress, search, filters and per-file actions.
 ///
 /// [onOpen], [onReveal], [onPause], [onResume] and [onCancel] return a short
@@ -156,8 +156,10 @@ class _DownloadsPanelState extends State<DownloadsPanel> {
 
   @override
   Widget build(BuildContext context) {
-    return _GlassPanel(
+    return ScreenFrame(
       palette: _p,
+      maxWidth: 900,
+      maxHeight: 700,
       child: ValueListenableBuilder<int>(
         valueListenable: widget.revision,
         builder: (context, _, _) {
@@ -267,88 +269,8 @@ class _DownloadsPanelState extends State<DownloadsPanel> {
   };
 }
 
-/// The frosted surface: a live blur of whatever is behind the window (one
-/// surface, so the cost does not multiply like per-tile blurs would), a tinted
-/// gradient, a faint accent glow and a hairline edge.
-class _GlassPanel extends StatelessWidget {
-  const _GlassPanel({required this.palette, required this.child});
-
-  final BrowserPalette palette;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = palette.isDark;
-    // High-contrast themes stay solid: transparency would hurt legibility.
-    final solid = palette.id.startsWith('high-contrast');
-    final radius = BorderRadius.circular(28);
-    final edge = (dark ? Colors.white : Colors.black).withValues(
-      alpha: solid ? 1 : (dark ? 0.16 : 0.10),
-    );
-    Widget surface = Container(
-      decoration: BoxDecoration(
-        borderRadius: radius,
-        border: Border.all(color: edge),
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            palette.chrome.withValues(alpha: solid ? 1 : (dark ? 0.70 : 0.78)),
-            palette.chrome.withValues(alpha: solid ? 1 : (dark ? 0.52 : 0.60)),
-          ],
-        ),
-      ),
-      child: Stack(
-        children: [
-          if (!solid)
-            Positioned(
-              top: -110,
-              right: -80,
-              child: IgnorePointer(
-                child: Container(
-                  width: 360,
-                  height: 360,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: RadialGradient(
-                      colors: [
-                        palette.accent.withValues(alpha: dark ? 0.22 : 0.16),
-                        palette.accent.withValues(alpha: 0),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          child,
-        ],
-      ),
-    );
-    if (!solid) {
-      surface = BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
-        child: surface,
-      );
-    }
-    return Material(
-      type: MaterialType.transparency,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: radius,
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: dark ? 0.5 : 0.22),
-              blurRadius: 60,
-              offset: const Offset(0, 24),
-            ),
-          ],
-        ),
-        child: ClipRRect(borderRadius: radius, child: surface),
-      ),
-    );
-  }
-}
-
+/// The Downloads title bar: the shared [ScreenHeader] with this window's two
+/// buttons as its actions.
 class _Header extends StatelessWidget {
   const _Header({
     required this.palette,
@@ -371,87 +293,37 @@ class _Header extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = palette;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 22, 16, 16),
-      child: Row(
-        children: [
-          Container(
-            width: 46,
-            height: 46,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  p.accent.withValues(alpha: 0.95),
-                  Color.lerp(p.accent, Colors.black, 0.28)!,
-                ],
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: p.accent.withValues(alpha: 0.35),
-                  blurRadius: 16,
-                  offset: const Offset(0, 6),
-                ),
-              ],
-            ),
-            child: Icon(
-              busy ? Icons.downloading_rounded : Icons.download_rounded,
-              color: Colors.white,
-              size: 26,
+    return ScreenHeader(
+      palette: p,
+      icon: busy ? Icons.downloading_rounded : Icons.download_rounded,
+      title: 'Downloads',
+      subtitle: subtitle,
+      onClose: onClose,
+      actions: [
+        TextButton.icon(
+          onPressed: canClear ? onClear : null,
+          style: TextButton.styleFrom(
+            foregroundColor: p.muted,
+            disabledForegroundColor: p.muted.withValues(alpha: 0.4),
+          ),
+          icon: const Icon(Icons.cleaning_services_outlined, size: 17),
+          label: const Text('Clear finished'),
+        ),
+        const SizedBox(width: 6),
+        FilledButton.icon(
+          onPressed: onNew,
+          style: FilledButton.styleFrom(
+            backgroundColor: p.accent.withValues(alpha: 0.18),
+            foregroundColor: p.ink,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: p.accent.withValues(alpha: 0.4)),
             ),
           ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Downloads',
-                  style: TextStyle(
-                    color: p.ink,
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.3,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(subtitle, style: TextStyle(color: p.muted, fontSize: 12.5)),
-              ],
-            ),
-          ),
-          TextButton.icon(
-            onPressed: canClear ? onClear : null,
-            style: TextButton.styleFrom(
-              foregroundColor: p.muted,
-              disabledForegroundColor: p.muted.withValues(alpha: 0.4),
-            ),
-            icon: const Icon(Icons.cleaning_services_outlined, size: 17),
-            label: const Text('Clear finished'),
-          ),
-          const SizedBox(width: 6),
-          FilledButton.icon(
-            onPressed: onNew,
-            style: FilledButton.styleFrom(
-              backgroundColor: p.accent.withValues(alpha: 0.18),
-              foregroundColor: p.ink,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-                side: BorderSide(color: p.accent.withValues(alpha: 0.4)),
-              ),
-            ),
-            icon: const Icon(Icons.add_link_rounded, size: 18),
-            label: const Text('New download'),
-          ),
-          const SizedBox(width: 4),
-          IconButton(
-            tooltip: 'Close',
-            onPressed: onClose,
-            icon: Icon(Icons.close_rounded, color: p.muted),
-          ),
-        ],
-      ),
+          icon: const Icon(Icons.add_link_rounded, size: 18),
+          label: const Text('New download'),
+        ),
+      ],
     );
   }
 }

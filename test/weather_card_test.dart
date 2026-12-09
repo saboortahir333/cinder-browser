@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:saboor_browser/services/weather_service.dart';
+import 'package:saboor_browser/ui/chrome/panels.dart';
+import 'package:saboor_browser/ui/start/cards/home_card.dart';
 import 'package:saboor_browser/ui/start/weather_card.dart';
 
 import 'weather_service_test.dart' show MemoryPrefs, forecast;
@@ -34,6 +37,25 @@ Future<void> _openCityDialog(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets(
+    'the weather menu opens in the glass style and closes on Escape',
+    (tester) async {
+      await _show(tester, _service((_) => forecast()));
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+      await tester.pumpAndSettle();
+      expect(find.byType(PanelSurface), findsOneWidget);
+      expect(
+        tester.widget<PanelSurface>(find.byType(PanelSurface)).glass,
+        isTrue,
+      );
+      expect(find.text('Hide weather'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(PanelSurface), findsNothing);
+      await _unmount(tester);
+    },
+  );
+
   testWidgets('shows the city, temperature, high and low', (tester) async {
     await _show(tester, _service((_) => forecast()));
     expect(find.text('Islamabad'), findsOneWidget);
@@ -47,6 +69,28 @@ void main() {
     );
     await _unmount(tester);
   });
+
+  testWidgets(
+    'a failed weather fetch still shows the card frame with its menu',
+    (tester) async {
+      await _show(tester, _service((_) => null));
+      expect(find.text("Can't reach the weather service"), findsOneWidget);
+      expect(
+        find.text('Islamabad'),
+        findsOneWidget,
+        reason: 'the city is still the card title',
+      );
+      expect(find.byIcon(Icons.more_horiz_rounded), findsOneWidget);
+      expect(find.byType(HomeCard), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('Change city…'), findsOneWidget);
+      expect(find.text('Hide weather'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      await _unmount(tester);
+    },
+  );
 
   testWidgets('a night reading uses the night icon', (tester) async {
     await _show(tester, _service((_) => forecast(isDay: 0)));
@@ -141,7 +185,9 @@ void main() {
 
   testWidgets('a search with no match says so', (tester) async {
     final service = _service(
-      (uri) => uri.host == WeatherService.geocodeHost ? <String, Object>{} : forecast(),
+      (uri) => uri.host == WeatherService.geocodeHost
+          ? <String, Object>{}
+          : forecast(),
     );
     await _show(tester, service);
     await _openCityDialog(tester);

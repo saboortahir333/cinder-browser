@@ -1,4 +1,3 @@
-
 import 'package:flutter/material.dart';
 
 import 'package:saboor_browser/models/browser_palette.dart';
@@ -268,6 +267,90 @@ class _SiteTileState extends State<SiteTile> {
                     overflow: TextOverflow.ellipsis,
                     textAlign: TextAlign.center,
                     style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      shadows: [
+                        Shadow(color: Color(0x99000000), blurRadius: 8),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The last tile in "Top sites": opens the add-shortcut dialog. Same footprint
+/// as [SiteTile], drawn flat (no blurred shadow).
+class AddSiteTile extends StatefulWidget {
+  const AddSiteTile({super.key, required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  State<AddSiteTile> createState() => _AddSiteTileState();
+}
+
+class _AddSiteTileState extends State<AddSiteTile> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return A11yFocus(
+      label: 'Add shortcut',
+      focusColor: Colors.white,
+      radius: 18,
+      onActivate: widget.onTap,
+      child: Tooltip(
+        message: 'Add a shortcut to a site',
+        waitDuration: const Duration(milliseconds: 600),
+        child: MouseRegion(
+          onEnter: (_) => setState(() => _hover = true),
+          onExit: (_) => setState(() => _hover = false),
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: SizedBox(
+              width: 100,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 130),
+                    curve: Curves.easeOutCubic,
+                    transform: Matrix4.translationValues(0, _hover ? -3 : 0, 0),
+                    width: 72,
+                    height: 72,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(
+                        alpha: _hover ? 0.26 : 0.16,
+                      ),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.34),
+                      ),
+                    ),
+                    child: const Center(
+                      child: Icon(
+                        Icons.add_rounded,
+                        size: 32,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 9),
+                  const Text(
+                    'Add shortcut',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
                       color: Colors.white,
                       fontSize: 12.5,
                       fontWeight: FontWeight.w500,

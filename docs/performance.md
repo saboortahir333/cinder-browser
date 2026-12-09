@@ -36,7 +36,8 @@ After the Firefox-style redesign (pill tabs, gradient themes, menu and site
 panels), same benchmark: typing worst frame 6 ms, page loading 5 ms, opening
 tabs 33 ms, **first** menu open 42 ms and first dismissal ~45 ms (one-time
 first-use cost of the panel's layers; later opens are ~5 ms). No frame over
-50 ms after startup. The benchmark also opens and dismisses the menu panel.
+50 ms after startup. The benchmark also opens and dismisses the menu panel, the
+home page's right-click menu and its Customize menu.
 
 Rules that keep it this way: no `TextOverflow.fade`, no `BackdropFilter`, no
 `drawShadow` on concave paths, no blurred shadows or opacity layers on things

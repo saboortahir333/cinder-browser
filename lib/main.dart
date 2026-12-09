@@ -10,9 +10,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show SemanticsService;
 import 'package:flutter/services.dart';
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart';
+import 'package:saboor_browser/ui/chrome/cinder_menu.dart';
 import 'package:saboor_browser/ui/chrome/tab_chip.dart';
 import 'package:saboor_browser/ui/chrome/certificate_dialog.dart';
 import 'package:saboor_browser/ui/chrome/panels.dart';
+import 'package:saboor_browser/ui/chrome/screen_widgets.dart';
+import 'package:saboor_browser/ui/chrome/shield_button.dart';
 import 'package:saboor_browser/ui/chrome/fullscreen_ui.dart';
 import 'package:saboor_browser/ui/chrome/window_chrome.dart';
 import 'package:saboor_browser/security/site_data.dart';
@@ -27,6 +30,8 @@ import 'package:saboor_browser/rendering/cdp_connection.dart' show CdpTransport;
 import 'package:saboor_browser/rendering/native_cdp_transport.dart';
 import 'package:saboor_browser/rendering/tab_cdp.dart';
 import 'package:saboor_browser/rendering/webview_cdp_host.dart';
+import 'package:saboor_browser/ui/start/cards/home_card_prefs.dart';
+import 'package:saboor_browser/ui/start/cards/home_cards_section.dart';
 import 'package:saboor_browser/ui/start/start_widgets.dart';
 import 'package:saboor_browser/ui/wallpapers/cinder_wallpapers.dart';
 import 'package:saboor_browser/src/rust/frb_generated.dart';
@@ -150,7 +155,9 @@ String? _engineDataDir;
 /// user-related data that must live on disk (the engine requires it):
 ///  - private window: a random temp folder, locked while open, deleted on exit
 ///  - named profile: %LOCALAPPDATA%\Cinder\Profiles\<id>\WebView2
-///  - default profile: the plugin's default folder
+///  - default profile: %LOCALAPPDATA%\flutter_webview_windows\<program>
+///    (the plugin's default folder, passed explicitly so it follows
+///    %LOCALAPPDATA%)
 Future<void> _configureEngineProfile() async {
   if (defaultTargetPlatform != TargetPlatform.windows) return;
   final launch = AppServices.launch;
@@ -174,7 +181,14 @@ Future<void> _configureEngineProfile() async {
           localAppData: local,
           exeStem: ProfilePaths.exeStemOf(Platform.resolvedExecutable),
         );
-        dir = ProfilePaths.namedProfileDir(launch.profileId, local);
+        // Named and default profiles both hand their folder to the engine.
+        // For the default profile this is the folder the plugin would pick
+        // itself, except that the plugin reads the Windows known-folder API
+        // (which ignores %LOCALAPPDATA%); passing it keeps the profile wherever
+        // %LOCALAPPDATA% points (e.g. a D: data root). WEBVIEW2_USER_DATA_FOLDER
+        // is no longer needed for that, and must not be set: it overrides this
+        // path for private windows too.
+        dir = _engineDataDir;
         if (dir != null) await Directory(dir).create(recursive: true);
       }
     }
@@ -396,11 +410,19 @@ class _SaboorBrowserAppState extends State<SaboorBrowserApp>
             borderRadius: BorderRadius.circular(18),
           ),
         ),
+        // Every menu uses showCinderMenu; this only keeps a stray Material menu
+        // (for example inside a dialog widget) on the same surface and shape.
         popupMenuTheme: PopupMenuThemeData(
-          color: _palette.chrome,
+          color: panelColor(_palette),
           elevation: 8,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: _palette.divider),
+          ),
+          textStyle: TextStyle(
+            color: _palette.ink,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w500,
           ),
         ),
         tooltipTheme: TooltipThemeData(
@@ -701,6 +723,15 @@ class _BrowserShellState extends State<BrowserShell>
   // through the encrypted cloud store and is skipped in private windows) ---
   final ClosedTabStack _closedTabs = ClosedTabStack();
 
+  /// Which home-page cards are on (Customize menu); loaded with the account's
+  /// settings in [_loadCloudPreferences].
+  final HomeCardPrefs _homeCards = HomeCardPrefs();
+
+  /// Trackers and ads blocked in this window since it started. The request
+  /// filter is torn down and rebuilt as protections are switched, so the home
+  /// card reads this stable counter instead of any one filter's.
+  final ValueNotifier<int> _blockedThisSession = ValueNotifier<int>(0);
+
   // Performance monitor: opt-in, local only, never in private windows.
   bool _perfHudOpen = false;
   final ValueNotifier<String?> _benchmarkStatus = ValueNotifier<String?>(null);
@@ -994,6 +1025,18 @@ class _BrowserShellState extends State<BrowserShell>
   /// Tabs that have a live webview to protect (not sleeping).
   Iterable<_BrowserTab> get _shieldableTabs => _tabs.where((t) => !t.sleeping && t.isInitialized);
 
+  /// A request filter whose blocks also feed [_blockedThisSession].
+  RequestFilter _newRequestFilter() {
+    final f = RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
+    var seen = 0;
+    f.blockedTotal.addListener(() {
+      final total = f.blockedTotal.value;
+      _blockedThisSession.value += total - seen;
+      seen = total;
+    });
+    return f;
+  }
+
   Future<void> _applyRequestFilter() async {
     if (!mounted) return;
     if (!_anyShieldOn) {
@@ -1005,7 +1048,7 @@ class _BrowserShellState extends State<BrowserShell>
       await old?.dispose();
       return;
     }
-    final f = _requestFilter ??= RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
+    final f = _requestFilter ??= _newRequestFilter();
     var all = true;
     for (final tab in List<_BrowserTab>.of(_shieldableTabs)) {
       if (!f.isLive(tab.id) && !await _armShield(tab)) all = false;
@@ -1099,6 +1142,8 @@ class _BrowserShellState extends State<BrowserShell>
       unawaited(PrefsStore.instance.setBool('shield_trackers', t));
       unawaited(PrefsStore.instance.setBool('shield_malware', m));
       unawaited(_syncRequestFilter());
+      // The home page's Privacy card says whether protection is on.
+      if (mounted) setState(() {});
     },
   );
 
@@ -1443,6 +1488,9 @@ class _BrowserShellState extends State<BrowserShell>
       // Signed out: forget everything that belonged to the account.
       AppServices.cloud.wipe();
       PrefsStore.instance.clearMemory();
+      unawaited(
+        _homeCards.load(),
+      ); // back to the defaults: nothing saved for a guest
       AppServices.account.stayPolicy.reset();
       WeatherService.instance.reset();
       HistoryService.instance.reset();
@@ -1494,6 +1542,7 @@ class _BrowserShellState extends State<BrowserShell>
     }
     final zoomRecord = cloud.get('zoom', 'sites');
     if (zoomRecord != null) _siteZoom = SiteZoomMemory.fromJson(zoomRecord);
+    await _homeCards.load();
   }
 
   /// Restores the previous session into sleeping tabs (so 50 saved tabs do
@@ -2351,8 +2400,11 @@ class _BrowserShellState extends State<BrowserShell>
   /// shield ends with the popup's webview (its connection closes with it).
   Future<void> _protectPopup(String extensionId, WebviewController c) async {
     if (!_anyShieldOn || !mounted) return;
-    final f = _requestFilter ??= RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
-    final cdp = await NativeCdpTransport.attach(WebviewCdpHost(c), kShieldEvents);
+    final f = _requestFilter ??= _newRequestFilter();
+    final cdp = await NativeCdpTransport.attach(
+      WebviewCdpHost(c),
+      kShieldEvents,
+    );
     await f.attach('extension-popup:$extensionId', cdp);
   }
 
@@ -2452,68 +2504,37 @@ class _BrowserShellState extends State<BrowserShell>
   }
 
   Future<void> _showExtensionsMenu() async {
-    final box = _extButtonKey.currentContext?.findRenderObject() as RenderBox?;
-    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
-    if (box == null || overlay == null) return;
-    final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
-    final position = RelativeRect.fromRect(
-      Rect.fromLTWH(topLeft.dx, topLeft.dy + box.size.height, box.size.width, 0),
-      Offset.zero & overlay.size,
-    );
+    final anchor = _anchorRect(_extButtonKey);
+    if (anchor == null) return;
     final list = ExtensionManager.instance.active;
-    final choice = await showMenu<String>(
-      context: context,
-      position: position,
-      color: _palette.chrome,
-      items: [
+    final choice = await showCinderMenu<String>(
+      context,
+      anchor: anchor,
+      alignRight: true,
+      palette: _palette,
+      width: 280,
+      label: 'Extensions',
+      entries: [
         if (list.isEmpty)
-          PopupMenuItem<String>(
+          const CinderMenuItem<String>(
+            value: 'none',
+            label: 'No extensions in this window',
             enabled: false,
-            child: Text(
-              'No extensions in this window',
-              style: TextStyle(color: _palette.muted, fontSize: 13),
-            ),
           ),
         for (final e in list)
-          PopupMenuItem<String>(
+          CinderMenuItem<String>(
             value: 'run:${e.id}',
-            height: 42,
-            child: Row(
-              children: [
-                SizedBox(width: 22, height: 22, child: _extensionIcon(e)),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    e.name,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: _palette.ink, fontSize: 13.5),
-                  ),
-                ),
-                if (e.grants.siteAccess == SiteAccess.onClick)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 8),
-                    child: Text(
-                      'on click',
-                      style: TextStyle(color: _palette.muted, fontSize: 11),
-                    ),
-                  ),
-              ],
-            ),
+            label: e.name,
+            leading: SizedBox(width: 20, height: 20, child: _extensionIcon(e)),
+            shortcut: e.grants.siteAccess == SiteAccess.onClick
+                ? 'on click'
+                : null,
           ),
-        const PopupMenuDivider(),
-        PopupMenuItem<String>(
+        const CinderMenuDivider<String>(),
+        const CinderMenuItem<String>(
           value: 'manage',
-          height: 40,
-          child: Row(
-            children: [
-              Icon(Icons.settings_outlined, size: 18, color: _palette.ink),
-              const SizedBox(width: 12),
-              Text(
-                'Manage extensions',
-                style: TextStyle(color: _palette.ink, fontSize: 13.5),
-              ),
-            ],
-          ),
+          icon: Icons.settings_outlined,
+          label: 'Manage extensions',
         ),
       ],
     );
@@ -3186,51 +3207,43 @@ class _BrowserShellState extends State<BrowserShell>
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refreshDialog) => Dialog(
-          backgroundColor: _palette.chrome,
+          backgroundColor: Colors.transparent,
           surfaceTintColor: Colors.transparent,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 780, maxHeight: 600),
+          elevation: 0,
+          insetPadding: const EdgeInsets.all(24),
+          child: ScreenFrame(
+            palette: _palette,
+            maxWidth: 780,
+            maxHeight: 600,
             child: DefaultTabController(
               length: 2,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(22, 14, 22, 20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(Icons.history, color: _palette.accent),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            'Browsing & Search History (Cloud Synced)',
-                            style: Theme.of(context).textTheme.titleLarge,
-                          ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ScreenHeader(
+                    palette: _palette,
+                    icon: Icons.history_rounded,
+                    title: 'History',
+                    subtitle:
+                        'Pages you visited. Synced end-to-end encrypted when you are signed in; guests keep it for this session only.',
+                    actions: [
+                      TextButton.icon(
+                        onPressed: () async {
+                          await HistoryService.instance.clearHistory();
+                          refreshDialog(() {});
+                        },
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        label: const Text('Clear History'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: destructiveColor(_palette),
                         ),
-                        TextButton.icon(
-                          onPressed: () async {
-                            await HistoryService.instance.clearHistory();
-                            refreshDialog(() {});
-                          },
-                          icon: const Icon(Icons.delete_outline, size: 18),
-                          label: const Text('Clear History'),
-                          style: TextButton.styleFrom(
-                            foregroundColor: Colors.redAccent,
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Close',
-                          onPressed: () => Navigator.pop(dialogContext),
-                          icon: const Icon(Icons.close),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      'Synced securely with your PostgreSQL Cloud Database.',
-                      style: TextStyle(color: _palette.muted, fontSize: 13),
-                    ),
-                    const SizedBox(height: 14),
-                    TabBar(
+                      ),
+                    ],
+                    onClose: () => Navigator.pop(dialogContext),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: TabBar(
                       labelColor: _palette.accent,
                       unselectedLabelColor: _palette.muted,
                       indicatorColor: _palette.accent,
@@ -3239,8 +3252,11 @@ class _BrowserShellState extends State<BrowserShell>
                         Tab(text: 'Search Queries'),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                    Expanded(
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
                       child: TabBarView(
                         children: [
                           _buildBrowsingHistoryList(dialogContext),
@@ -3248,8 +3264,8 @@ class _BrowserShellState extends State<BrowserShell>
                         ],
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -3276,37 +3292,20 @@ class _BrowserShellState extends State<BrowserShell>
             ),
           );
         }
-        return ListView.separated(
+        return ListView.builder(
+          padding: const EdgeInsets.only(top: 4),
           itemCount: items.length,
-          separatorBuilder: (_, _) => const Divider(height: 1),
           itemBuilder: (context, index) {
             final item = items[index];
             final url = item['url']?.toString() ?? '';
-            final title = item['title']?.toString() ?? url;
+            final rawTitle = item['title']?.toString() ?? '';
+            final title = rawTitle.trim().isEmpty ? url : rawTitle;
             final timeStr = item['last_visited_at']?.toString() ?? '';
-            return ListTile(
-              dense: true,
-              leading: Icon(
-                Icons.language,
-                color: _palette.muted,
-                size: 20,
-              ),
-              title: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: _palette.ink,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              subtitle: Text(
-                '$url ${timeStr.isEmpty ? '' : '• $timeStr'}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: _palette.muted, fontSize: 11),
-              ),
-              trailing: const Icon(Icons.arrow_forward_ios, size: 13),
+            return ScreenListRow(
+              palette: _palette,
+              leading: SiteGlyph(host: Uri.tryParse(url)?.host ?? '', size: 22),
+              title: title,
+              subtitle: '$url ${timeStr.isEmpty ? '' : '• $timeStr'}'.trim(),
               onTap: () {
                 Navigator.pop(dialogContext);
                 unawaited(_navigate(url, source: NavSource.restore));
@@ -3336,28 +3335,18 @@ class _BrowserShellState extends State<BrowserShell>
             ),
           );
         }
-        return ListView.separated(
+        return ListView.builder(
+          padding: const EdgeInsets.only(top: 4),
           itemCount: items.length,
-          separatorBuilder: (_, _) => const Divider(height: 1),
           itemBuilder: (context, index) {
             final item = items[index];
             final query = item['query_text']?.toString() ?? '';
             final timeStr = item['searched_at']?.toString() ?? '';
-            return ListTile(
-              dense: true,
-              leading: Icon(Icons.search, color: _palette.accent, size: 20),
-              title: Text(
-                query,
-                style: TextStyle(
-                  color: _palette.ink,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              subtitle: Text(
-                timeStr,
-                style: TextStyle(color: _palette.muted, fontSize: 11),
-              ),
-              trailing: const Icon(Icons.arrow_forward_ios, size: 13),
+            return ScreenListRow(
+              palette: _palette,
+              leading: Icon(Icons.search_rounded, color: _palette.accent, size: 22),
+              title: query,
+              subtitle: timeStr,
               onTap: () {
                 Navigator.pop(dialogContext);
                 unawaited(_navigate(query));
@@ -3487,6 +3476,9 @@ class _BrowserShellState extends State<BrowserShell>
     unawaited(_requestFilter?.dispose());
     _requestFilter = null;
     _filterUp.dispose();
+    _blockedThisSession.dispose();
+    // _homeCards holds no resources; an account change finishing its load after
+    // this point would otherwise notify a disposed notifier.
     unawaited(_devToolsController?.dispose() ?? Future<void>.value());
     for (final tab in [..._tabs, ..._downloadTabs]) {
       unawaited(tab.dispose());
@@ -3755,8 +3747,10 @@ class _BrowserShellState extends State<BrowserShell>
       unawaited(_armSecurity(tab)); // independent of the shields: it only reads
       await _shieldsReady.future.timeout(const Duration(seconds: 5), onTimeout: () {});
       if (_anyShieldOn && mounted) {
-        _requestFilter ??= RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);
-        final armed = await _armShield(tab).timeout(const Duration(seconds: 5), onTimeout: () => false);
+        _requestFilter ??= _newRequestFilter();
+        final armed = await _armShield(
+          tab,
+        ).timeout(const Duration(seconds: 5), onTimeout: () => false);
         if (!armed) _scheduleFilterRetry();
       }
       await tab.controller.setDefaultContextMenusEnabled(false);
@@ -4544,6 +4538,12 @@ class _BrowserShellState extends State<BrowserShell>
   Future<void> _reopenClosedTab() async {
     final snapshot = _closedTabs.pop();
     if (snapshot == null) return;
+    await _openSnapshot(snapshot);
+  }
+
+  /// Opens [snapshot] in a new foreground tab (Ctrl+Shift+T and the home page's
+  /// Recently closed card share this).
+  Future<void> _openSnapshot(TabSnapshot snapshot) async {
     final decision = UrlPolicy.checkNavigation(snapshot.url, NavSource.restore);
     if (decision.isBlocked) return;
     final tab = _BrowserTab()
@@ -4695,72 +4695,21 @@ class _BrowserShellState extends State<BrowserShell>
     required Offset globalPosition,
     required List<List<_BrowserContextAction>> groups,
   }) {
-    final overlay =
-        Overlay.of(context).context.findRenderObject()! as RenderBox;
-    final localPosition = overlay.globalToLocal(globalPosition);
-    final menuPosition = RelativeRect.fromLTRB(
-      localPosition.dx,
-      localPosition.dy,
-      overlay.size.width - localPosition.dx,
-      overlay.size.height - localPosition.dy,
-    );
-
-    return showMenu<_BrowserContextAction>(
-      context: context,
-      position: menuPosition,
-      color: _palette.raised,
-      elevation: 12,
-      shadowColor: Colors.black.withValues(alpha: 0.22),
-      constraints: const BoxConstraints(minWidth: 204, maxWidth: 240),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
-        side: BorderSide(color: _palette.soft),
-      ),
-      items: [
+    return showCinderMenu<_BrowserContextAction>(
+      context,
+      at: globalPosition,
+      palette: _palette,
+      width: 232,
+      label: 'Context menu',
+      entries: [
         for (var groupIndex = 0; groupIndex < groups.length; groupIndex++) ...[
-          if (groupIndex > 0) const PopupMenuDivider(height: 8),
+          if (groupIndex > 0) const CinderMenuDivider<_BrowserContextAction>(),
           for (final action in groups[groupIndex])
-            PopupMenuItem<_BrowserContextAction>(
+            CinderMenuItem<_BrowserContextAction>(
               value: action,
-              height: 42,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: Row(
-                children: [
-                  Container(
-                    width: 27,
-                    height: 27,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: _isDestructiveContextAction(action)
-                          ? const Color(0xFFB42318).withValues(alpha: 0.1)
-                          : _palette.accent.withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(7),
-                    ),
-                    child: Icon(
-                      _contextActionIcon(action),
-                      size: 16,
-                      color: _isDestructiveContextAction(action)
-                          ? const Color(0xFFB42318)
-                          : _palette.accent,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      _contextActionLabel(action),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: _isDestructiveContextAction(action)
-                            ? const Color(0xFFB42318)
-                            : _palette.ink,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+              icon: _contextActionIcon(action),
+              label: _contextActionLabel(action),
+              destructive: _isDestructiveContextAction(action),
             ),
         ],
       ],
@@ -5941,6 +5890,16 @@ class _BrowserShellState extends State<BrowserShell>
                 child: CinderMark(size: 22),
               ),
             ),
+          // One click to the tab list, like the tab-search button in Chrome.
+          ToolbarButton(
+            palette: _palette,
+            tooltip: 'Search tabs (Ctrl+Shift+A)',
+            icon: Icons.search_rounded,
+            size: 30,
+            iconSize: 18,
+            onPressed: () => unawaited(_showTabSearch()),
+          ),
+          const SizedBox(width: 4),
           Expanded(child: _buildTabsArea()),
           if (_isPrivate) CaptionDragRegion(child: _buildPrivateBadge()),
           // Full screen has no window buttons: F11 leaves it.
@@ -6095,12 +6054,13 @@ class _BrowserShellState extends State<BrowserShell>
         final accountTip = synced
             ? 'Account: sync on'
             : (needsAction ? 'Account: action needed' : 'Account: guest');
-        return PopupMenuButton<String>(
-          tooltip: (_isPrivate || AppServices.launch.profileId == ProfileRegistry.defaultId)
+        return CinderMenuButton<String>(
+          tooltip:
+              (_isPrivate ||
+                  AppServices.launch.profileId == ProfileRegistry.defaultId)
               ? accountTip
               : '$accountTip · Profile: $_currentProfileName',
-          color: _palette.raised,
-          position: PopupMenuPosition.under,
+          palette: _palette,
           icon: Badge(
             isLabelVisible: needsAction,
             smallSize: 8,
@@ -6125,26 +6085,33 @@ class _BrowserShellState extends State<BrowserShell>
               unawaited(_showProfileSwitcher());
             }
           },
-          itemBuilder: (context) => [
+          entries: () => [
             if (!_isPrivate)
-              PopupMenuItem(
+              CinderMenuItem(
                 value: 'account',
-                child: Text(
-                  synced
-                      ? 'Account & sync'
-                      : (needsAction ? 'Finish sync setup…' : 'Sign in to sync…'),
-                ),
+                icon: Icons.account_circle_outlined,
+                label: synced
+                    ? 'Account & sync'
+                    : (needsAction ? 'Finish sync setup…' : 'Sign in to sync…'),
               ),
-            const PopupMenuItem(value: 'search', child: Text('Search engine…')),
-            const PopupMenuItem(
+            const CinderMenuItem(
+              value: 'search',
+              icon: Icons.manage_search_rounded,
+              label: 'Search engine…',
+            ),
+            const CinderMenuItem(
               value: 'private',
-              child: Text('New private window  (Ctrl+Shift+N)'),
+              icon: Icons.visibility_off_outlined,
+              label: 'New private window',
+              shortcut: 'Ctrl+Shift+N',
             ),
             if (!_isPrivate) ...[
-              const PopupMenuDivider(),
-              const PopupMenuItem(
+              const CinderMenuDivider(),
+              const CinderMenuItem(
                 value: 'profiles',
-                child: Text('Switch profile…  (Ctrl+Shift+M)'),
+                icon: Icons.people_outline_rounded,
+                label: 'Switch profile…',
+                shortcut: 'Ctrl+Shift+M',
               ),
             ],
           ],
@@ -6549,6 +6516,12 @@ class _BrowserShellState extends State<BrowserShell>
     }
   }
 
+  /// True for an http(s) address: the pages the shield button speaks about.
+  bool _isWebAddress(String url) {
+    final scheme = Uri.tryParse(url)?.scheme;
+    return scheme == 'http' || scheme == 'https';
+  }
+
   Widget _addressBar(_BrowserTab tab) {
     // What the engine reported for this page, not a guess from the address.
     final view = connectionView(url: tab.url, state: tab.security.state, loading: tab.isLoading);
@@ -6653,6 +6626,22 @@ class _BrowserShellState extends State<BrowserShell>
                       ),
                     ),
                   ),
+                if (_isWebAddress(tab.url))
+                  ListenableBuilder(
+                    // The session counter changes whenever anything is blocked;
+                    // the per-page number is read from the live filter.
+                    listenable: Listenable.merge([_blockedThisSession, _filterUp]),
+                    builder: (context, _) {
+                      final live = _requestFilter != null && _filterUp.value && _shieldsOnFor(tab.url);
+                      final host = Uri.tryParse(tab.url)?.host ?? '';
+                      return ShieldButton(
+                        palette: _palette,
+                        on: live,
+                        blocked: live ? (_requestFilter?.blockedByHost[host] ?? 0) : 0,
+                        onPressed: () => unawaited(_showSiteInfo(tab)),
+                      );
+                    },
+                  ),
                 if (_passwordKeyVisible(tab))
                   ToolbarButton(
                     palette: _palette,
@@ -6677,7 +6666,8 @@ class _BrowserShellState extends State<BrowserShell>
                       ? _toggleBookmark
                       : null,
                 ),
-                const SizedBox(width: 3),
+                // A little more room now that the bar's ends are fully round.
+                const SizedBox(width: 5),
               ],
             ),
           );
@@ -6849,29 +6839,48 @@ class _BrowserShellState extends State<BrowserShell>
             Positioned(
               right: 18,
               bottom: 16,
-              child: Tooltip(
-                message: 'Customize themes and wallpapers',
-                child: GestureDetector(
-                  onTap: _showAppearanceSettings,
-                  child: const MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: FrostedSurface(
-                      radius: 20,
-                      padding: EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.tune_rounded, size: 16, color: Colors.white),
-                          SizedBox(width: 8),
-                          Text(
-                            'Customize',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
+              // A Builder, not a GlobalKey: the old and the new start page are
+              // both in the tree while a tab switch animates.
+              child: Builder(
+                builder: (buttonContext) => A11yFocus(
+                  label: 'Customize this page',
+                  focusColor: Colors.white,
+                  radius: 20,
+                  onActivate: () =>
+                      unawaited(_showHomeCustomizeMenu(buttonContext)),
+                  child: Tooltip(
+                    message: 'Choose the cards on this page, and its theme',
+                    child: GestureDetector(
+                      onTap: () =>
+                          unawaited(_showHomeCustomizeMenu(buttonContext)),
+                      child: const MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: FrostedSurface(
+                          radius: 20,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 9,
                           ),
-                        ],
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.tune_rounded,
+                                size: 16,
+                                color: Colors.white,
+                              ),
+                              SizedBox(width: 8),
+                              Text(
+                                'Customize',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -6881,6 +6890,37 @@ class _BrowserShellState extends State<BrowserShell>
         ],
       ),
     );
+  }
+
+  /// The home page's Customize menu: which cards show, and a way into themes.
+  Future<void> _showHomeCustomizeMenu(BuildContext buttonContext) async {
+    final anchor = anchorRectOf(buttonContext);
+    final weather = WeatherService.instance;
+    final choice = await showCinderMenu<String>(
+      context,
+      entries: homeCustomizeEntries(
+        prefs: _homeCards,
+        weatherOn: weather.enabled,
+      ),
+      palette: _palette,
+      style: CinderMenuStyle.glass,
+      anchor: anchor,
+      alignRight: true,
+      label: 'Customize menu',
+    );
+    if (!mounted || choice == null) return;
+    switch (choice) {
+      case 'themes':
+        await _showAppearanceSettings();
+      case 'weather':
+        await weather.setEnabled(!weather.enabled);
+      default:
+        for (final id in HomeCardId.values) {
+          if (id.name == choice) {
+            await _homeCards.setOn(id, !_homeCards.isOn(id));
+          }
+        }
+    }
   }
 
   Widget _privateHomeColumn() {
@@ -6943,8 +6983,66 @@ class _BrowserShellState extends State<BrowserShell>
         const SizedBox(height: 28),
         _startSearchBox(),
         const SizedBox(height: 40),
-        _topSitesAndWeather(heading),
-        const SizedBox(height: 40),
+        // Top sites and the weather card; each can be switched off in Customize.
+        ListenableBuilder(
+          listenable: Listenable.merge([_homeCards, WeatherService.instance]),
+          builder: (context, _) {
+            final sites = _homeCards.isOn(HomeCardId.topSites);
+            final weather = WeatherService.instance.enabled;
+            if (!sites && !weather) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 40),
+              child: _topSitesAndWeather(
+                heading,
+                sites: sites,
+                weather: weather,
+              ),
+            );
+          },
+        ),
+        HomeCardsSection(
+          prefs: _homeCards,
+          blocked: _blockedThisSession,
+          protectionOn: _anyShieldOn,
+          downloads: () => DownloadService.instance.items,
+          downloadsRevision: DownloadService.instance.revision,
+          loadBookmarks: () =>
+              BookmarkService.instance.fetchBookmarks(limit: 20),
+          closedTabs: _closedTabs.items,
+          onOpenPrivacy: () => unawaited(_showShieldsSettingsDialog()),
+          onRevealDownload: (item) => unawaited(_revealDownload(item)),
+          onOpenDownloads: () => unawaited(_showDownloadsDialog()),
+          onOpenUrl: (url) =>
+              unawaited(_navigate(url, source: NavSource.restore)),
+          onOpenBookmarks: () => unawaited(_showBookmarksDialog()),
+          onReopenTab: (snapshot) {
+            if (_closedTabs.take(snapshot)) unawaited(_openSnapshot(snapshot));
+          },
+          bottomGap: 40,
+        ),
+        ListenableBuilder(
+          listenable: _homeCards,
+          builder: (context, _) => _homeCards.isOn(HomeCardId.recentPages)
+              ? _recentPagesBlock(heading)
+              : const SizedBox.shrink(),
+        ),
+        const SizedBox(height: 34),
+        Text(
+          'Wallpaper: $_wallpaperName',
+          style: TextStyle(
+            color: Colors.white.withValues(alpha: 0.55),
+            fontSize: 11.5,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// "Pick up where you left off": the last few pages visited.
+  Widget _recentPagesBlock(Widget Function(String) heading) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
         heading('Pick up where you left off'),
         const SizedBox(height: 14),
         FutureBuilder<List<Map<String, dynamic>>>(
@@ -6994,21 +7092,17 @@ class _BrowserShellState extends State<BrowserShell>
             );
           },
         ),
-        const SizedBox(height: 34),
-        Text(
-          'Wallpaper: $_wallpaperName',
-          style: TextStyle(
-            color: Colors.white.withValues(alpha: 0.55),
-            fontSize: 11.5,
-          ),
-        ),
       ],
     );
   }
 
   /// "Top sites" with the weather card at its right; on a narrow window the
-  /// card moves below the tiles.
-  Widget _topSitesAndWeather(Widget Function(String) heading) {
+  /// card moves below the tiles. Either part can be left out ([sites], [weather]).
+  Widget _topSitesAndWeather(
+    Widget Function(String) heading, {
+    bool sites = true,
+    bool weather = true,
+  }) {
     final tiles = Wrap(
       spacing: 10,
       runSpacing: 18,
@@ -7029,34 +7123,48 @@ class _BrowserShellState extends State<BrowserShell>
           ),
       ],
     );
-    final weather = WeatherCard(palette: _palette);
+    // Open the add-shortcut dialog from the last tile, so adding a site is
+    // discoverable without the right-click menu.
+    final tilesWithAdd = Wrap(
+      spacing: 10,
+      runSpacing: 18,
+      children: [
+        ...tiles.children,
+        AddSiteTile(onTap: () => unawaited(_showEditShortcutDialog())),
+      ],
+    );
+    final weatherCard = WeatherCard(palette: _palette);
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 640;
-        final sites = Column(
+        final sitesColumn = Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             heading('Top sites'),
             const SizedBox(height: 16),
-            tiles,
+            tilesWithAdd,
           ],
         );
+        if (!weather) return sitesColumn;
+        if (!sites) {
+          return Align(alignment: Alignment.centerLeft, child: weatherCard);
+        }
         if (wide) {
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(child: sites),
+              Expanded(child: sitesColumn),
               const SizedBox(width: 18),
               Padding(
                 padding: const EdgeInsets.only(top: 2),
-                child: weather,
+                child: weatherCard,
               ),
             ],
           );
         }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          children: [sites, const SizedBox(height: 22), weather],
+          children: [sitesColumn, const SizedBox(height: 22), weatherCard],
         );
       },
     );
@@ -7147,65 +7255,53 @@ class _BrowserShellState extends State<BrowserShell>
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, refreshDialog) => Dialog(
-          backgroundColor: _palette.chrome,
+          backgroundColor: Colors.transparent,
           surfaceTintColor: Colors.transparent,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 680, maxHeight: 560),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(22, 14, 22, 20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.bookmarks_outlined, color: _palette.accent),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'Bookmarks',
-                          style: Theme.of(context).textTheme.titleLarge,
+          elevation: 0,
+          insetPadding: const EdgeInsets.all(24),
+          child: ScreenFrame(
+            palette: _palette,
+            maxWidth: 680,
+            maxHeight: 560,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ScreenHeader(
+                  palette: _palette,
+                  icon: Icons.bookmarks_outlined,
+                  title: 'Bookmarks',
+                  subtitle:
+                      'Your saved pages. Synced end-to-end encrypted when you are signed in. Right-click a bookmark in the bar to remove it.',
+                  actions: [
+                    Tooltip(
+                      message: 'Toggle bookmarks bar (Ctrl+Shift+B)',
+                      child: TextButton.icon(
+                        onPressed: () async {
+                          await _toggleBookmarksBar();
+                          refreshDialog(() {});
+                        },
+                        style: TextButton.styleFrom(foregroundColor: _palette.muted),
+                        icon: Icon(
+                          _showBookmarksBar
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                          size: 16,
                         ),
+                        label: Text(_showBookmarksBar ? 'Hide bar' : 'Show bar'),
                       ),
-                      Tooltip(
-                        message: 'Toggle bookmarks bar (Ctrl+Shift+B)',
-                        child: TextButton.icon(
-                          onPressed: () async {
-                            await _toggleBookmarksBar();
-                            refreshDialog(() {});
-                          },
-                          icon: Icon(
-                            _showBookmarksBar
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
-                            size: 16,
-                          ),
-                          label: Text(
-                            _showBookmarksBar ? 'Hide bar' : 'Show bar',
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Close',
-                        onPressed: () => Navigator.pop(dialogContext),
-                        icon: const Icon(Icons.close),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    'Cloud-synced bookmarks. Right-click any bookmark in the bar to remove it.',
-                    style: TextStyle(color: _palette.muted, fontSize: 13),
-                  ),
-                  const SizedBox(height: 14),
-                  Expanded(
+                    ),
+                  ],
+                  onClose: () => Navigator.pop(dialogContext),
+                ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
                     child: FutureBuilder<List<Map<String, dynamic>>>(
                       future: BookmarkService.instance.fetchBookmarks(),
                       builder: (context, snapshot) {
-                        if (snapshot.connectionState ==
-                            ConnectionState.waiting) {
+                        if (snapshot.connectionState == ConnectionState.waiting) {
                           return Center(
-                            child: CircularProgressIndicator(
-                              color: _palette.accent,
-                            ),
+                            child: CircularProgressIndicator(color: _palette.accent),
                           );
                         }
                         final items = snapshot.data ?? [];
@@ -7239,56 +7335,32 @@ class _BrowserShellState extends State<BrowserShell>
                             ),
                           );
                         }
-                        return ListView.separated(
+                        return ListView.builder(
+                          padding: const EdgeInsets.only(top: 4),
                           itemCount: items.length,
-                          separatorBuilder: (_, _) => const Divider(height: 1),
                           itemBuilder: (context, index) {
                             final bm = items[index];
                             final url = bm['url']?.toString() ?? '';
-                            final title = bm['title']?.toString() ?? url;
-                            final createdAt =
-                                bm['created_at']?.toString() ?? '';
-                            return ListTile(
-                              dense: true,
-                              leading: Icon(
-                                Icons.bookmark_rounded,
-                                color: _palette.accent,
-                                size: 20,
+                            final rawTitle = bm['title']?.toString() ?? '';
+                            final title = rawTitle.trim().isEmpty ? url : rawTitle;
+                            final createdAt = bm['created_at']?.toString() ?? '';
+                            return ScreenListRow(
+                              palette: _palette,
+                              leading: SiteGlyph(
+                                host: Uri.tryParse(url)?.host ?? '',
+                                size: 22,
                               ),
-                              title: Text(
-                                title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: _palette.ink,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              subtitle: Text(
-                                '$url${createdAt.isEmpty ? '' : '  •  $createdAt'}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: _palette.muted,
-                                  fontSize: 11,
-                                ),
-                              ),
+                              title: title,
+                              subtitle: '$url${createdAt.isEmpty ? '' : '  •  $createdAt'}',
                               trailing: IconButton(
                                 tooltip: 'Remove bookmark',
-                                icon: const Icon(
-                                  Icons.delete_outline,
-                                  size: 18,
-                                ),
-                                color: Colors.redAccent,
+                                icon: const Icon(Icons.delete_outline, size: 18),
+                                color: destructiveColor(_palette),
                                 onPressed: () async {
-                                  await BookmarkService.instance.removeBookmark(
-                                    url,
-                                  );
+                                  await BookmarkService.instance.removeBookmark(url);
                                   unawaited(_loadBookmarks());
                                   if (_activeTab?.url == url) {
-                                    setState(
-                                      () => _currentPageBookmarked = false,
-                                    );
+                                    setState(() => _currentPageBookmarked = false);
                                   }
                                   refreshDialog(() {});
                                 },
@@ -7303,8 +7375,8 @@ class _BrowserShellState extends State<BrowserShell>
                       },
                     ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),

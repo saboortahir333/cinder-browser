@@ -20,7 +20,11 @@ void main() {
   });
 
   test('no code path creates a request filter without asking _anyShieldOn first', () {
-    final creations = RegExp(r'_requestFilter \?\?= RequestFilter\(').allMatches(src).toList();
+    // Every creation goes through _newRequestFilter (it also feeds the home page's
+    // blocked-count card), so that helper must be the only place that constructs one.
+    expect(RegExp(r'\bRequestFilter\(').allMatches(src), hasLength(1));
+    expect(src, contains('final f = RequestFilter(policy: _requestPolicy, onLost: _onShieldLost);'));
+    final creations = RegExp(r'_requestFilter \?\?= _newRequestFilter\(\)').allMatches(src).toList();
     expect(creations, isNotEmpty);
     for (final m in creations) {
       final before = src.substring((m.start - 600).clamp(0, src.length), m.start);

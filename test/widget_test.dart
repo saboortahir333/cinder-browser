@@ -7,6 +7,8 @@ import 'package:saboor_browser/models/browser_palette.dart';
 import 'package:saboor_browser/services/app_services.dart'
     show AppServices, LaunchOptions;
 import 'package:saboor_browser/ui/chrome/chrome_widgets.dart' show UrlBarFrame;
+import 'package:saboor_browser/ui/chrome/panels.dart' show PanelSurface;
+import 'package:saboor_browser/ui/start/cards/privacy_card.dart' show PrivacyCard;
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 
@@ -82,8 +84,88 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Top sites'), findsOneWidget);
+    expect(find.text('Add shortcut'), findsOneWidget);
     expect(find.byTooltip('New tab'), findsOneWidget);
     expect(find.byTooltip('Appearance settings'), findsOneWidget);
+  });
+
+  group('home page Customize menu', () {
+    Future<void> pumpHome(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: BrowserShell(palette: palette, onPaletteSelected: _ignorePalette),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+    }
+
+    Finder menuItem(String label) =>
+        find.descendant(of: find.byType(PanelSurface), matching: find.text(label));
+
+    testWidgets('lists the cards with a check on those that are on', (tester) async {
+      await pumpHome(tester);
+      await tester.tap(find.text('Customize'));
+      await tester.pumpAndSettle();
+      for (final label in ['Top sites', 'Weather', 'Privacy', 'Downloads', 'Bookmarks', 'Recently closed', 'Recent pages', 'Themes & wallpapers…']) {
+        expect(menuItem(label), findsOneWidget, reason: label);
+      }
+      // Every card starts on, so there is a check mark per card (not on Themes).
+      expect(find.descendant(of: find.byType(PanelSurface), matching: find.byIcon(Icons.check_rounded)), findsNWidgets(7));
+    });
+
+    testWidgets('turns a card off and back on', (tester) async {
+      await pumpHome(tester);
+      expect(find.byType(PrivacyCard), findsOneWidget);
+
+      await tester.tap(find.text('Customize'));
+      await tester.pumpAndSettle();
+      await tester.tap(menuItem('Privacy'));
+      await tester.pumpAndSettle();
+      expect(find.byType(PrivacyCard), findsNothing);
+
+      await tester.tap(find.text('Customize'));
+      await tester.pumpAndSettle();
+      await tester.tap(menuItem('Privacy'));
+      await tester.pumpAndSettle();
+      expect(find.byType(PrivacyCard), findsOneWidget);
+    });
+
+    testWidgets('hides the top sites block and brings it back', (tester) async {
+      await pumpHome(tester);
+      expect(find.text('Top sites'), findsOneWidget);
+      await tester.tap(find.text('Customize'));
+      await tester.pumpAndSettle();
+      await tester.tap(menuItem('Top sites'));
+      await tester.pumpAndSettle();
+      expect(find.text('Top sites'), findsNothing);
+      expect(find.text('Add shortcut'), findsNothing);
+    });
+
+    testWidgets('a card hides itself from its own menu', (tester) async {
+      await pumpHome(tester);
+      final more = find.descendant(of: find.byType(PrivacyCard), matching: find.byIcon(Icons.more_horiz_rounded));
+      await tester.ensureVisible(more); // the cards sit below the fold of the page
+      await tester.pumpAndSettle();
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+      await tester.tap(menuItem('Hide this card'));
+      await tester.pumpAndSettle();
+      expect(find.byType(PrivacyCard), findsNothing);
+    });
+
+    testWidgets('Themes & wallpapers opens the appearance dialog', (tester) async {
+      await pumpHome(tester);
+      await tester.tap(find.text('Customize'));
+      await tester.pumpAndSettle();
+      await tester.tap(menuItem('Themes & wallpapers…'));
+      await tester.pumpAndSettle();
+      expect(find.text('Customize your browser themes and daily landscape wallpapers.'), findsOneWidget);
+    });
   });
 
   testWidgets('address bar text does not mirror into the start-page search box and the dropdown matches its width', (tester) async {
@@ -192,9 +274,14 @@ void main() {
     await tester.tap(find.text('Top sites'), buttons: kSecondaryMouseButton);
     await tester.pumpAndSettle();
 
+    // The page itself now has an "Add shortcut" tile, so look inside the menu.
+    final menuItem = find.descendant(
+      of: find.byType(PanelSurface),
+      matching: find.text('Add shortcut'),
+    );
     expect(find.text('New tab'), findsWidgets);
-    expect(find.text('Add shortcut'), findsOneWidget);
-    await tester.tap(find.text('Add shortcut'));
+    expect(menuItem, findsOneWidget);
+    await tester.tap(menuItem);
     await tester.pumpAndSettle();
     expect(find.text('Add Shortcut'), findsOneWidget);
   });
