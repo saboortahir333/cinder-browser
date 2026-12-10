@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import '../../core/appearance/appearance_controller.dart';
 import '../../core/appearance/browser_palette.dart';
 import '../../core/appearance/wallpaper_catalog.dart';
+import '../../core/theme/cinder_tokens.dart';
+import '../../shared/widgets/cinder_page.dart';
 import 'wallpaper_preview_page.dart';
 import 'wallpaper_view.dart';
 
@@ -14,14 +16,46 @@ class AppearancePage extends StatelessWidget {
   Widget build(BuildContext context) {
     return DefaultTabController(
       length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Appearance'),
-          bottom: const TabBar(
-            tabs: [Tab(text: 'Themes'), Tab(text: 'Wallpapers')],
-          ),
-        ),
+      child: CinderPage(
+        title: 'Appearance',
+        bottom: const _SegmentedTabs(),
         body: const TabBarView(children: [_ThemesTab(), _WallpapersTab()]),
+      ),
+    );
+  }
+}
+
+/// The Themes / Wallpapers switch, drawn as a rounded segmented bar.
+class _SegmentedTabs extends StatelessWidget implements PreferredSizeWidget {
+  const _SegmentedTabs();
+
+  @override
+  Size get preferredSize => const Size.fromHeight(58);
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(CinderRadii.chip),
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: TabBar(
+          dividerColor: Colors.transparent,
+          indicatorSize: TabBarIndicatorSize.tab,
+          indicatorPadding: const EdgeInsets.all(4),
+          indicator: BoxDecoration(
+            color: EmberColors.ember,
+            borderRadius: BorderRadius.circular(CinderRadii.chip - 4),
+          ),
+          labelColor: EmberColors.ground,
+          unselectedLabelColor: scheme.onSurfaceVariant,
+          labelStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          tabs: const [Tab(text: 'Themes'), Tab(text: 'Wallpapers')],
+        ),
       ),
     );
   }
@@ -41,23 +75,31 @@ class _ThemesTab extends StatelessWidget {
     final palettes = [for (final p in kPalettes) if (p.id != 'private') p];
     return Column(
       children: [
-        SwitchListTile(
-          title: const Text('Match phone light / dark'),
-          subtitle: const Text('Uses Cinder Light or Cinder Dark automatically'),
-          value: controller.followSystem,
-          onChanged: (on) {
-            if (on) {
-              controller.useSystemTheme();
-            } else {
-              controller.setPalette(controller.chosenPalette);
-            }
-          },
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: SectionCard(
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Match phone light / dark'),
+              subtitle:
+                  const Text('Uses Cinder Light or Cinder Dark automatically'),
+              value: controller.followSystem,
+              onChanged: (on) {
+                if (on) {
+                  controller.useSystemTheme();
+                } else {
+                  controller.setPalette(controller.chosenPalette);
+                }
+              },
+            ),
+          ),
         ),
         Expanded(
           child: GridView.builder(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 2,
+            // Two columns on a phone; more on wider screens.
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 190,
               mainAxisSpacing: 12,
               crossAxisSpacing: 12,
               childAspectRatio: 1.45,
@@ -103,7 +145,7 @@ class _PaletteCard extends StatelessWidget {
           decoration: BoxDecoration(
             color: p.hasGradient ? null : p.chrome,
             gradient: p.chromeGradient,
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(CinderRadii.card),
             border: Border.all(
               color: selected ? p.accent : p.soft,
               width: selected ? 3 : 1,
@@ -181,27 +223,30 @@ class _WallpapersTabState extends State<_WallpapersTab> {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Row(
-            children: [
-              const Icon(Icons.blur_on, size: 20),
-              const SizedBox(width: 8),
-              const Text('Soften'),
-              Expanded(
-                child: Slider(
-                  value: controller.soften,
-                  max: AppearanceController.maxSoften,
-                  onChanged: controller.setSoften,
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+          child: SectionCard(
+            child: Row(
+              children: [
+                const Icon(Icons.blur_on_rounded, size: 20),
+                const SizedBox(width: 8),
+                const Text('Soften'),
+                Expanded(
+                  child: Slider(
+                    activeColor: EmberColors.ember,
+                    value: controller.soften,
+                    max: AppearanceController.maxSoften,
+                    onChanged: controller.setSoften,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
         SizedBox(
-          height: 48,
+          height: 52,
           child: ListView(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 16),
             children: [
               _chip('All', null),
               for (final c in WallpaperCatalog.categories) _chip(c, c),
@@ -210,12 +255,13 @@ class _WallpapersTabState extends State<_WallpapersTab> {
         ),
         Expanded(
           child: GridView.builder(
-            padding: const EdgeInsets.all(12),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              childAspectRatio: 0.56,
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+            // Two tall columns on a phone; more on wider screens.
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 170,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              childAspectRatio: 0.62,
             ),
             itemCount: items.length,
             itemBuilder: (context, i) => _WallpaperTile(
@@ -233,6 +279,18 @@ class _WallpapersTabState extends State<_WallpapersTab> {
         child: ChoiceChip(
           label: Text(label),
           selected: _category == value,
+          showCheckmark: false,
+          selectedColor: EmberColors.ember,
+          labelStyle: TextStyle(
+            fontWeight: FontWeight.w600,
+            color: _category == value
+                ? EmberColors.ground
+                : Theme.of(context).colorScheme.onSurface,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(CinderRadii.chip),
+            side: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+          ),
           onSelected: (_) => setState(() => _category = value),
         ),
       );
@@ -246,7 +304,7 @@ class _WallpaperTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final primary = Theme.of(context).colorScheme.primary;
+    const primary = EmberColors.ember;
     return Semantics(
       button: true,
       selected: selected,
@@ -258,7 +316,7 @@ class _WallpaperTile extends StatelessWidget {
           ),
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(CinderRadii.card),
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -292,7 +350,7 @@ class _WallpaperTile extends StatelessWidget {
               if (selected)
                 DecoratedBox(
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(CinderRadii.card),
                     border: Border.all(color: primary, width: 3),
                   ),
                   child: Align(

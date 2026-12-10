@@ -4,9 +4,10 @@
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
-        android:label="cinder_mobile"
+        android:label="Cinder"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round">
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -3,6 +3,8 @@ import 'dart:ui' show PointMode;
 
 import 'package:flutter/material.dart';
 
+import 'skyline_painter.dart';
+
 /// A built-in wallpaper that is painted in code: no download, no tracking,
 /// instant, resolution-independent, and identical on every machine. Each one
 /// layers a base gradient, soft glowing "light blobs", a vignette and a touch
@@ -19,6 +21,7 @@ class CinderWallpaperSpec {
     this.sparks = 0,
     this.seed = 1,
     this.category = 'Cinder originals',
+    this.skyline,
   });
 
   final String id;
@@ -37,6 +40,9 @@ class CinderWallpaperSpec {
 
   /// Group shown in the wallpaper library.
   final String category;
+
+  /// A city silhouette painted over the glow (the Cityscapes wallpapers).
+  final Skyline? skyline;
 }
 
 class LightBlob {
@@ -492,6 +498,96 @@ class CinderWallpapers {
     ],
   );
 
+  // -- Cityscapes: painted skylines (mobile library only) -------------------
+
+  static const CinderWallpaperSpec midnightSkyline = CinderWallpaperSpec(
+    id: 'midnight-skyline',
+    name: 'Midnight Skyline',
+    subtitle: 'A navy city with teal windows still awake.',
+    category: 'Cityscapes',
+    top: Color(0xFF050A1C),
+    bottom: Color(0xFF0B1F3A),
+    sparks: 45,
+    seed: 41,
+    blobs: [
+      LightBlob(0.0, 0.8, 1.1, Color(0xFF1FB7B0), 0.45),
+      LightBlob(-0.7, -0.5, 0.9, Color(0xFF2B4BA8), 0.4),
+    ],
+    skyline: Skyline(
+      layers: 3,
+      silhouette: Color(0xFF050912),
+      windowLight: Color(0xFF39E1D0),
+      windowDensity: 0.3,
+      seed: 5,
+    ),
+  );
+
+  static const CinderWallpaperSpec neonRain = CinderWallpaperSpec(
+    id: 'neon-rain',
+    name: 'Neon Rain',
+    subtitle: 'Magenta and violet haze over cyan windows.',
+    category: 'Cityscapes',
+    top: Color(0xFF0B0620),
+    bottom: Color(0xFF241046),
+    sparks: 30,
+    seed: 47,
+    blobs: [
+      LightBlob(0.6, 0.8, 1.0, Color(0xFFFF2E97), 0.55),
+      LightBlob(-0.6, -0.2, 0.9, Color(0xFF7A3CFF), 0.5),
+      LightBlob(0.1, 0.9, 0.7, Color(0xFF2DE2FF), 0.3),
+    ],
+    skyline: Skyline(
+      layers: 4,
+      silhouette: Color(0xFF0A0616),
+      windowLight: Color(0xFF4DF0FF),
+      windowDensity: 0.28,
+      seed: 9,
+    ),
+  );
+
+  static const CinderWallpaperSpec goldenHourCity = CinderWallpaperSpec(
+    id: 'golden-hour-city',
+    name: 'Golden Hour City',
+    subtitle: 'The sun setting behind warm-lit towers.',
+    category: 'Cityscapes',
+    top: Color(0xFF3A1F4D),
+    bottom: Color(0xFFFFA24A),
+    seed: 53,
+    blobs: [
+      LightBlob(0.0, 0.55, 0.95, Color(0xFFFFD08A), 0.8),
+      LightBlob(-0.8, -0.6, 0.9, Color(0xFF6B3FA0), 0.4),
+    ],
+    skyline: Skyline(
+      layers: 3,
+      silhouette: Color(0xFF2A1420),
+      windowLight: Color(0xFFFFE0A0),
+      windowDensity: 0.22,
+      seed: 14,
+    ),
+  );
+
+  static const CinderWallpaperSpec dawnHaze = CinderWallpaperSpec(
+    id: 'dawn-haze',
+    name: 'Dawn Haze',
+    subtitle: 'Soft peach and lilac before the city wakes.',
+    category: 'Cityscapes',
+    isLight: true,
+    top: Color(0xFFFFD9C7),
+    bottom: Color(0xFFC9B7F0),
+    seed: 59,
+    blobs: [
+      LightBlob(0.0, 0.3, 1.0, Color(0xFFFFB38A), 0.5),
+      LightBlob(-0.7, -0.6, 0.9, Color(0xFFFFF1D6), 0.6),
+    ],
+    skyline: Skyline(
+      layers: 3,
+      silhouette: Color(0xFF8B7AA8),
+      windowLight: Color(0xFFFFF3E0),
+      windowDensity: 0.15,
+      seed: 21,
+    ),
+  );
+
   /// Everything offered in the library (the private backdrop excluded).
   static const List<CinderWallpaperSpec> library = [
     ember,
@@ -522,6 +618,10 @@ class CinderWallpapers {
     linen,
     sageAir,
     slate,
+    midnightSkyline,
+    neonRain,
+    goldenHourCity,
+    dawnHaze,
   ];
 
   static CinderWallpaperSpec? byId(String? id) {
@@ -597,6 +697,10 @@ class _CinderWallpaperPainter extends CustomPainter {
           ).createShader(rect),
       );
     }
+
+    // 2b. City silhouette (Cityscapes only), over the glow, under the vignette.
+    final skyline = spec.skyline;
+    if (skyline != null) paintSkyline(canvas, size, skyline);
 
     // 3. Vignette (dark art only) to pull focus to the middle.
     if (!spec.isLight) {

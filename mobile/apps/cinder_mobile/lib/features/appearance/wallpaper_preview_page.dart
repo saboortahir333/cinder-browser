@@ -2,9 +2,10 @@ import 'package:flutter/material.dart';
 
 import '../../core/appearance/appearance_controller.dart';
 import '../../core/appearance/wallpaper_catalog.dart';
+import '../../core/theme/cinder_tokens.dart';
 import 'wallpaper_view.dart';
 
-/// Full-screen preview of one wallpaper, with a button to use it.
+/// The full-screen preview of one wallpaper, with a button to use it.
 class WallpaperPreviewPage extends StatelessWidget {
   const WallpaperPreviewPage({super.key, required this.wallpaper});
 
@@ -24,7 +25,12 @@ class WallpaperPreviewPage extends StatelessWidget {
           padding: const EdgeInsets.all(6),
           child: IconButton.filledTonal(
             tooltip: 'Back',
-            icon: const Icon(Icons.arrow_back),
+            style: IconButton.styleFrom(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(CinderRadii.chip),
+              ),
+            ),
+            icon: const Icon(Icons.arrow_back_rounded),
             onPressed: () => Navigator.of(context).pop(),
           ),
         ),
@@ -72,6 +78,19 @@ class WallpaperPreviewPage extends StatelessWidget {
                     ],
                     const SizedBox(height: 16),
                     FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: EmberColors.ember,
+                        foregroundColor: EmberColors.ground,
+                        minimumSize: const Size.fromHeight(54),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(CinderRadii.chip),
+                        ),
+                        textStyle: const TextStyle(
+                          fontFamily: CinderFonts.ui,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 16,
+                        ),
+                      ),
                       onPressed: isCurrent
                           ? null
                           : () {

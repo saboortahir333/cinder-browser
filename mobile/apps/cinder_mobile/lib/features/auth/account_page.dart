@@ -4,6 +4,7 @@ import 'package:cinder_core/cinder_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../shared/widgets/cinder_page.dart';
 import 'account_service.dart';
 import 'device_security.dart';
 import 'passphrase_meter.dart';
@@ -48,10 +49,11 @@ class _AccountPageState extends State<AccountPage> {
         AccountState.unlocked => const _AccountSummary(),
       };
     }
-    return Scaffold(
-      appBar: AppBar(title: const Text('Account')),
-      body: SafeArea(
-        child: ListView(padding: const EdgeInsets.all(20), children: [body]),
+    return CinderPage(
+      title: 'Account',
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+        children: [body],
       ),
     );
   }

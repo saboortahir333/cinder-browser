@@ -105,9 +105,10 @@ class Wallpaper {
 class WallpaperCatalog {
   WallpaperCatalog._();
 
-  /// Order the categories are shown in.
+  /// The order the categories are shown in.
   static const List<String> categories = [
     'Cinder originals',
+    'Cityscapes',
     'Landscapes',
     'Coast & Water',
     'Space & Night',
@@ -136,6 +137,77 @@ class WallpaperCatalog {
       : [for (final w in all) if (w.category == category) w];
 
   static const List<Wallpaper> _photos = [
+    // Cityscapes (each one was opened and checked before it was added).
+    Wallpaper.photo(
+      id: 'photo-city-rooftop-dusk',
+      name: 'Rooftop Dusk',
+      category: 'Cityscapes',
+      subtitle: 'Warm lights switching on across the rooftops.',
+      photoPath: 'photo-1763241287143-047ab2696b1e',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-harbour-lights',
+      name: 'Harbour Lights',
+      category: 'Cityscapes',
+      subtitle: 'A waterfront skyline and its reflections.',
+      photoPath: 'photo-1762838896693-c7fd24c003bc',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-blue-hour',
+      name: 'Blue Hour Towers',
+      category: 'Cityscapes',
+      subtitle: 'Glass towers by the water as the day ends.',
+      photoPath: 'photo-1514565131-fce0801e5785',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-evening-haze',
+      name: 'Evening Haze',
+      category: 'Cityscapes',
+      subtitle: 'Towers glowing through the evening haze.',
+      photoPath: 'photo-1496568816309-51d7c20e3b21',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-sunset-skyline',
+      name: 'Sunset Skyline',
+      category: 'Cityscapes',
+      subtitle: 'A skyline cut out against a copper sky.',
+      photoPath: 'photo-1517511620798-cec17d428bc0',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-red-dusk',
+      name: 'Red Dusk',
+      category: 'Cityscapes',
+      subtitle: 'A dark river and a city waking up.',
+      photoPath: 'photo-1507752533523-5186b0bc4c43',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-golden-canyon',
+      name: 'Golden Canyon',
+      category: 'Cityscapes',
+      subtitle: 'Low sun along a street of towers.',
+      photoPath: 'photo-1480714378408-67cf0d13bc1b',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-lakefront',
+      name: 'Lakefront Aerial',
+      category: 'Cityscapes',
+      subtitle: 'Towers meeting the water at sunset.',
+      photoPath: 'photo-1477959858617-67f85cf4f1df',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-light-trails',
+      name: 'Light Trails',
+      category: 'Cityscapes',
+      subtitle: 'A highway streaming toward the skyline.',
+      photoPath: 'photo-1506606401543-2e73709cebb4',
+    ),
+    Wallpaper.photo(
+      id: 'photo-city-wet-neon',
+      name: 'Wet Neon Street',
+      category: 'Cityscapes',
+      subtitle: 'Neon reflected on a rain-wet street.',
+      photoPath: 'photo-1601042879364-f3947d3f9c16',
+    ),
     Wallpaper.photo(
       id: 'photo-granite-meadow',
       name: 'Granite Meadow',

@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../../shared/widgets/cinder_page.dart';
+import 'tab_card.dart';
 import 'tabs_controller.dart';
 
-/// Grid of open tabs. Tap to switch, X to close, + for a new tab.
+/// The grid of open tabs. Tap a card to switch, X to close, "New tab" to open
+/// another.
 class TabSwitcherPage extends StatelessWidget {
   const TabSwitcherPage({super.key, required this.controller});
 
@@ -14,82 +17,68 @@ class TabSwitcherPage extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         final tabs = controller.tabs;
-        return Scaffold(
-          appBar: AppBar(
-            title: Text('${tabs.length} ${tabs.length == 1 ? 'tab' : 'tabs'}'),
-            actions: [
-              IconButton(
-                tooltip: 'New tab',
-                icon: const Icon(Icons.add),
-                onPressed: () {
-                  controller.newTab();
-                  Navigator.of(context).pop();
-                },
-              ),
-            ],
-          ),
-          body: GridView.builder(
-            padding: const EdgeInsets.all(12),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 2,
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 12,
-              childAspectRatio: 1.3,
-            ),
-            itemCount: tabs.length,
-            itemBuilder: (context, i) {
-              final tab = tabs[i];
-              final selected = i == controller.activeIndex;
-              final scheme = Theme.of(context).colorScheme;
-              return Card(
-                clipBehavior: Clip.antiAlias,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  side: BorderSide(
-                    color: selected ? scheme.primary : Colors.transparent,
-                    width: 2,
-                  ),
-                ),
-                child: InkWell(
-                  onTap: () {
-                    controller.select(i);
-                    Navigator.of(context).pop();
-                  },
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 4, 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Align(
-                          alignment: Alignment.centerRight,
-                          child: IconButton(
-                            tooltip: 'Close tab',
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(Icons.close, size: 18),
-                            onPressed: () => controller.close(i),
+
+        Widget cardFor(int i) {
+          final tab = tabs[i];
+          final host = tab.hasPage ? (Uri.tryParse(tab.url!)?.host ?? '') : '';
+          return TabCard(
+            title: tab.title,
+            subtitle: tab.hasPage ? host : 'Start page',
+            selected: i == controller.activeIndex,
+            onTap: () {
+              controller.select(i);
+              Navigator.of(context).pop();
+            },
+            onClose: () => controller.close(i),
+          );
+        }
+
+        return CinderPage(
+          title: '${tabs.length} ${tabs.length == 1 ? 'tab' : 'tabs'}',
+          body: Column(
+            children: [
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                  children: [
+                    // Two cards per row; each row is as tall as its taller card
+                    // so large text can never overflow.
+                    for (var i = 0; i < tabs.length; i += 2)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(child: cardFor(i)),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: i + 1 < tabs.length
+                                    ? cardFor(i + 1)
+                                    : const SizedBox.shrink(),
+                              ),
+                            ],
                           ),
                         ),
-                        Text(
-                          tab.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall,
-                        ),
-                        const Spacer(),
-                        Text(
-                          tab.hasPage ? Uri.tryParse(tab.url!)?.host ?? '' : 'New tab',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                color: scheme.onSurfaceVariant,
-                              ),
-                        ),
-                      ],
-                    ),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    icon: const Icon(Icons.add_rounded),
+                    label: const Text('New tab'),
+                    onPressed: () {
+                      controller.newTab();
+                      Navigator.of(context).pop();
+                    },
                   ),
                 ),
-              );
-            },
+              ),
+            ],
           ),
         );
       },

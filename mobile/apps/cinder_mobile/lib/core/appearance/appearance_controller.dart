@@ -9,13 +9,19 @@ import 'wallpaper_catalog.dart';
 /// be saved as one encrypted record (the ids match desktop), so nothing is
 /// written to the phone.
 class AppearanceController extends ChangeNotifier {
-  AppearanceController({BrowserPalette? palette, Wallpaper? wallpaper})
-      : _chosen = palette ?? kPalettes.first,
-        _wallpaper = wallpaper ?? WallpaperCatalog.defaultWallpaper;
+  AppearanceController({
+    BrowserPalette? palette,
+    Wallpaper? wallpaper,
+    bool followSystem = true,
+  })  : _chosen = palette ?? kPalettes.first,
+        _wallpaper = wallpaper ?? WallpaperCatalog.defaultWallpaper,
+        // A named parameter cannot be private, so it cannot be a formal.
+        // ignore: prefer_initializing_formals
+        _followSystem = followSystem;
 
   BrowserPalette _chosen;
   Wallpaper _wallpaper;
-  bool _followSystem = true;
+  bool _followSystem;
   double _soften = 0.25;
 
   static const double maxSoften = 0.6;

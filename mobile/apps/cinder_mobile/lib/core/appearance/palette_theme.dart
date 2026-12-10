@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../theme/cinder_tokens.dart';
 import 'browser_palette.dart';
 
 /// Builds the app's [ThemeData] from one of the shared Cinder palettes, so the
@@ -34,10 +35,46 @@ ThemeData themeFromPalette(BrowserPalette p) {
     onInverseSurface: p.chrome,
   );
 
+  // Material's own text theme, with the body font Figtree and the display and
+  // headline styles in Bricolage Grotesque.
+  final base = ThemeData(
+    brightness: scheme.brightness,
+    useMaterial3: true,
+  ).textTheme.apply(
+        fontFamily: CinderFonts.ui,
+        bodyColor: p.ink,
+        displayColor: p.ink,
+      );
+  TextStyle? display(TextStyle? s) =>
+      s?.copyWith(fontFamily: CinderFonts.display, fontWeight: FontWeight.w700);
+  final textTheme = base.copyWith(
+    displayLarge: display(base.displayLarge),
+    displayMedium: display(base.displayMedium),
+    displaySmall: display(base.displaySmall),
+    headlineLarge: display(base.headlineLarge),
+    headlineMedium: display(base.headlineMedium),
+    headlineSmall: display(base.headlineSmall),
+  );
+
   return ThemeData(
     useMaterial3: true,
     colorScheme: scheme,
+    fontFamily: CinderFonts.ui,
+    textTheme: textTheme,
     scaffoldBackgroundColor: p.chrome,
-    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: p.chrome,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(
+        borderRadius:
+            BorderRadius.vertical(top: Radius.circular(CinderRadii.sheet)),
+      ),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(CinderRadii.chip),
+      ),
+    ),
   );
 }

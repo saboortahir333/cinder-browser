@@ -9,6 +9,7 @@ import 'features/auth/account_backend.dart';
 import 'features/auth/account_service.dart';
 import 'features/auth/device_security.dart';
 import 'features/auth/secret_store.dart';
+import 'features/welcome/welcome_store.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -34,7 +35,7 @@ Future<void> main() async {
     secrets: secrets,
     authenticator: LocalDeviceAuthenticator(),
   );
-  runApp(CinderApp(account: account));
+  runApp(CinderApp(account: account, welcome: WelcomeStore(secrets)));
   // Resolved after the first frame so a slow or missing network never delays
   // the browser opening; the account simply shows as signed out until done.
   unawaited(account.restore());

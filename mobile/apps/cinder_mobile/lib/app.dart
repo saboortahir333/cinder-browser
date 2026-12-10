@@ -1,21 +1,30 @@
 import 'package:flutter/material.dart';
 
 import 'core/appearance/appearance_controller.dart';
+import 'core/appearance/browser_palette.dart';
 import 'core/appearance/palette_theme.dart';
 import 'features/auth/account_service.dart';
 import 'features/browser/browser_page.dart';
+import 'features/welcome/welcome_gate.dart';
+import 'features/welcome/welcome_store.dart';
 
 class CinderApp extends StatefulWidget {
-  const CinderApp({super.key, required this.account});
+  const CinderApp({super.key, required this.account, required this.welcome});
 
   final AccountService account;
+  final WelcomeStore welcome;
 
   @override
   State<CinderApp> createState() => _CinderAppState();
 }
 
 class _CinderAppState extends State<CinderApp> with WidgetsBindingObserver {
-  final AppearanceController _appearance = AppearanceController();
+  // Cinder's own Ember theme is the default; the phone's light/dark setting is
+  // only followed if the user chooses "follow system".
+  final AppearanceController _appearance = AppearanceController(
+    palette: kPalettes.firstWhere((p) => p.id == 'ember'),
+    followSystem: false,
+  );
   Brightness _platform =
       WidgetsBinding.instance.platformDispatcher.platformBrightness;
 
@@ -57,7 +66,10 @@ class _CinderAppState extends State<CinderApp> with WidgetsBindingObserver {
               title: 'Cinder',
               debugShowCheckedModeBanner: false,
               theme: themeFromPalette(_appearance.paletteFor(_platform)),
-              home: const BrowserPage(),
+              home: WelcomeGate(
+                store: widget.welcome,
+                child: const BrowserPage(),
+              ),
             );
           },
         ),
